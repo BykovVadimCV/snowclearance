@@ -1,0 +1,114 @@
+"""Typed configuration for SnowClearance Phase 1 OpenVINO CPU engine."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _default_path(env_name: str, container_path: str, local_rel: str) -> Path:
+    raw = os.getenv(env_name)
+    if raw:
+        return Path(raw)
+    cp = Path(container_path)
+    if cp.is_file():
+        return cp
+    return _repo_root() / local_rel
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+@dataclass(frozen=True)
+class Config:
+    # Model & Calibration Artifacts (supports 2-, 3-, or 4-output v6_stage2_6 OpenVINO IRs)
+    model_xml: Path = _default_path(
+        "ROOFCHECK_MODEL_XML",
+        "/models/roof_dinov2_fpn_stage2_6_4out.xml",
+        "models/roof_dinov2_fpn_stage2_6_4out.xml",
+    )
+    cal_json: Path | None = _default_path(
+        "ROOFCHECK_CAL_JSON",
+        "/app/configs/calibration.json",
+        "configs/calibration.json",
+    )
+    stacked_judge_json: Path | None = _default_path(
+        "ROOFCHECK_STACKED_JUDGE_JSON",
+        "/app/configs/phase1_stacked_judge.json",
+        "configs/phase1_stacked_judge.json",
+    )
+    bundle_manifest_json: Path | None = _default_path(
+        "ROOFCHECK_BUNDLE_MANIFEST_JSON",
+        "/app/configs/bundle_manifest.sha256.json",
+        "configs/bundle_manifest.sha256.json",
+    )
+    camera_rois_json: Path | None = (
+        Path(os.environ["ROOFCHECK_CAMERA_ROIS_JSON"])
+        if os.getenv("ROOFCHECK_CAMERA_ROIS_JSON")
+        else None
+    )
+    model_version: str = os.getenv("ROOFCHECK_MODEL_VERSION", "snowclearance_v4_0_phase1")
+    verify_bundle_hashes: bool = _env_bool("ROOFCHECK_VERIFY_HASHES", False)
+
+    # Verdict Mode:
+    #   strict_binary=False (recommended production mode): emits `needs_human_review` / `rejected_ood`
+    #   strict_binary=True  (legacy binary gate mode): maps in-domain roofs strictly to violation vs cleared
+    strict_binary: bool = _env_bool("ROOFCHECK_STRICT_BINARY", False)
+
+    # CPU Pinning, Static Shape & Memory-Leak Hygiene (Contract Section 8)
+    threads: int = int(os.getenv("ROOFCHECK_THREADS", "4"))
+    pcore_only: bool = _env_bool("ROOFCHECK_PCORE_ONLY", True)
+    enable_cpu_pinning: bool = _env_bool("ROOFCHECK_CPU_PINNING", True)
+    cpu_cache_capacity: int = int(os.getenv("ROOFCHECK_CPU_CACHE_CAPACITY", "16"))
+    input_size: int = int(os.getenv("ROOFCHECK_INPUT_SIZE", "518"))
+    max_long_edge: int = int(os.getenv("ROOFCHECK_MAX_LONG_EDGE", "1280"))
+    max_queue: int = int(os.getenv("ROOFCHECK_MAX_QUEUE", "16"))
+    max_upload_mb: int = int(os.getenv("ROOFCHECK_MAX_UPLOAD_MB", "25"))
+    malloc_trim_every: int = int(os.getenv("ROOFCHECK_MALLOC_TRIM_EVERY", "150"))
+    release_memory_idle_s: float = float(os.getenv("ROOFCHECK_RELEASE_MEMORY_IDLE_S", "300.0"))
+
+    # Semantic Mask Extraction
+    max_roof_bg_prob: float = float(os.getenv("ROOFCHECK_MAX_ROOF_BG_PROB", "0.25"))
+    pixel_snow_thresh: float = float(os.getenv("ROOFCHECK_PIXEL_SNOW_THRESH", "0.55"))
+    max_viol_bg_prob: float = float(os.getenv("ROOFCHECK_MAX_VIOL_BG_PROB", "0.22"))
+    min_roof_comp_frame_frac: float = float(os.getenv("ROOFCHECK_MIN_ROOF_COMP_FRAC", "0.015"))
+
+    # Domain & Target Roof Thresholds (removed unsafe 25% CLS-OOD street-snow bypass!)
+    min_roof_frac: float = float(os.getenv("ROOFCHECK_MIN_ROOF_FRAC", "0.018"))
+    roof_area_gate_override_pct: float = float(os.getenv("ROOFCHECK_ROOF_GATE_OVERRIDE_PCT", "5.0"))
+
+    # Snowbank, Panel-Bridged & Eave-Edge Thresholds (ЖНМ-2005/04)
+    min_per_roof_fill: float = float(os.getenv("ROOFCHECK_MIN_PER_ROOF_FILL", "0.12"))
+    min_bridged_roof_fill: float = float(os.getenv("ROOFCHECK_MIN_BRIDGED_ROOF_FILL", "0.16"))
+    min_bank_frame_frac: float = float(os.getenv("ROOFCHECK_MIN_BANK_FRAME_FRAC", "0.025"))
+    min_eave_rim_snow_fill: float = float(os.getenv("ROOFCHECK_MIN_EAVE_RIM_FILL", "0.20"))
+
+    # Sub-Mask Photometric Physics & Wide-Band Oriented Seam Guard (<5cm visible-seam frost filter)
+    seam_min_roof_scale_px: float = float(os.getenv("ROOFCHECK_SEAM_MIN_ROOF_SCALE_PX", "110.0"))
+    seam_radon_hp_thresh: float = float(os.getenv("ROOFCHECK_SEAM_RADON_HP_THRESH", "0.38"))
+    seam_r_global_thresh: float = float(os.getenv("ROOFCHECK_SEAM_R_GLOBAL_THRESH", "0.48"))
+    seam_algn_blk_thresh: float = float(os.getenv("ROOFCHECK_SEAM_ALGN_BLK_THRESH", "0.45"))
+    seam_fft_dir_thresh: float = float(os.getenv("ROOFCHECK_SEAM_FFT_DIR_THRESH", "0.58"))
+    max_blob_green_excess: float = float(os.getenv("ROOFCHECK_MAX_BLOB_GREEN_EXCESS", "8.0"))
+
+    # Photometric matte-dome vs blotchy frost/bare-metal breakthrough thresholds
+    frost_max_matte_core_frac: float = float(os.getenv("ROOFCHECK_FROST_MAX_MATTE_FRAC", "0.22"))
+    frost_min_dark_edge_break: float = float(os.getenv("ROOFCHECK_FROST_MIN_DARK_BREAK", "0.62"))
+    frost_min_median_grad: float = float(os.getenv("ROOFCHECK_FROST_MIN_MED_GRAD", "11.5"))
+
+    soft_eave_frac: float = float(os.getenv("ROOFCHECK_SOFT_EAVE_FRAC", "0.05"))
+    default_use_auto_roi: bool = _env_bool("ROOFCHECK_DEFAULT_AUTO_ROI", True)
+
+    audit_log_dir: Path | None = (
+        Path(os.environ["ROOFCHECK_AUDIT_LOG_DIR"])
+        if os.getenv("ROOFCHECK_AUDIT_LOG_DIR")
+        else None
+    )

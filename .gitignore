@@ -1,0 +1,44 @@
+# Strict data & weight hygiene: client photos, test crops, and binary model weights NEVER enter Git
+models/*.bin
+models/*.xml
+models/*.onnx
+models/*.pt
+models/*.pth
+*.pt
+*.pth
+*.onnx
+*.bin
+*.xml
+
+# Images, archives, and datasets
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.bmp
+*.tiff
+*.zip
+*.tar
+*.tar.gz
+data/
+out/
+logs/
+artifacts/
+eval_out/
+
+# Python / IDE / OS
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+.env
+.DS_Store
+.idea/
+.vscode/

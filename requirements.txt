@@ -1,0 +1,9 @@
+openvino>=2025.0
+fastapi>=0.115,<1
+uvicorn>=0.32,<1
+python-multipart>=0.0.12
+numpy>=1.26,<3
+opencv-python-headless>=4.9
+pillow>=10.0
+psutil>=6.0
+prometheus-client>=0.21

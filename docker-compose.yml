@@ -1,0 +1,26 @@
+services:
+  snowclearance:
+    build: .
+    image: snowclearance:v4.0-phase1
+    container_name: snowclearance-mlgate
+    restart: unless-stopped
+    # Verify 4 non-sibling physical P-core IDs on i9-14900KS via: lscpu -e=CPU,CORE,ONLINE
+    cpuset: "0,2,4,6"
+    mem_limit: 8g
+    memswap_limit: 8g
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      CUDA_VISIBLE_DEVICES: ""
+      ROOFCHECK_MODEL_XML: /models/roof_dinov2_fpn_stage2_6_4out.xml
+      ROOFCHECK_CAL_JSON: /app/configs/calibration.json
+      ROOFCHECK_STACKED_JUDGE_JSON: /app/configs/phase1_stacked_judge.json
+      ROOFCHECK_MODEL_VERSION: snowclearance_v4_0_phase1
+      ROOFCHECK_THREADS: "4"
+      ROOFCHECK_PCORE_ONLY: "true"
+      ROOFCHECK_CPU_CACHE_CAPACITY: "16"
+      ROOFCHECK_MAX_QUEUE: "16"
+      ROOFCHECK_AUDIT_LOG_DIR: /logs
+    volumes:
+      - ./models:/models:ro
+      - ./logs:/logs

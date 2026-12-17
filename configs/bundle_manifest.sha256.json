@@ -1,0 +1,22 @@
+{
+  "bundle_version": "snowclearance_v4_0_phase1",
+  "backbone_checkpoint_lineage": "v6_stage2_6_4out (commercially clean; zero COCO-Stuff NC or MoGe-2 weights)",
+  "artifacts": {
+    "model_xml": {
+      "filename": "roof_dinov2_fpn_stage2_6_4out.xml",
+      "sha256": "513c949707f1225c03201a819f1cf079b72335e39118a20b3efa25dc3aecbae5"
+    },
+    "model_bin": {
+      "filename": "roof_dinov2_fpn_stage2_6_4out.bin",
+      "sha256": "275e682a701f7fd56784300d4e6838727af3f7a9b3a8e8961aaaa194b0c24170"
+    },
+    "calibration_json": {
+      "filename": "calibration.json",
+      "sha256": "5cd72e1670d12ab4650bbb611141040e1fc5e1641d9290c8d687f915a28efe39"
+    },
+    "stacked_judge_json": {
+      "filename": "phase1_stacked_judge.json",
+      "sha256": "7036a4c851615db845f05f0ac79277f003e0bab3fd5aaa753a46abcfa20b2737"
+    }
+  }
+}

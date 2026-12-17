@@ -1,0 +1,84 @@
+{
+  "schema": "moscow_code_zhnm_2005_04_independent_audit_v1",
+  "description": "Independent visual Moscow-Code (ЖНМ-2005/04) ground-truth audit of the 64 paired roof IDs. Separates mislabeled autumn bare roofs and cleared <5cm visible-seam frost roofs from genuine heavy snow (>=5cm / eave accumulation) and icicle violations.",
+  "overrides_from_raw_covered": {
+    "180da0aa": {
+      "raw_label": 1,
+      "moscow_violation": 0,
+      "snow_tier_4": 0,
+      "category": "mislabel_autumn_bare_metal",
+      "note": "Timestamp 07-10-2025 with autumn yellow leaves and dry bare galvanized standing-seam metal; zero snow."
+    },
+    "ab38cc6a": {
+      "raw_label": 1,
+      "moscow_violation": 0,
+      "snow_tier_4": 1,
+      "category": "cleared_thin_frost_visible_seams",
+      "note": "Long diagonal standing-seam slope cleared down to <2cm protective frost streaks; all standing-seam ribs and dark grey metal pans exposed."
+    },
+    "b68864c7": {
+      "raw_label": 1,
+      "moscow_violation": 0,
+      "snow_tier_4": 1,
+      "category": "cleared_thin_frost_visible_seams",
+      "note": "Pitched standing-seam roof cleared across all 7 panels; thin <2-3cm crusty residue with every seam lock and bare metal patch visible and clean gutter."
+    },
+    "184b9c48": {
+      "raw_label": 1,
+      "moscow_violation": 0,
+      "snow_tier_4": 1,
+      "category": "cleared_thin_frost_visible_seams",
+      "note": "Galvanized standing-seam roof with thin <2cm translucent frosty streaks; metallic luster and every vertical standing seam clearly visible, clean eave."
+    },
+    "4fc275a1": {
+      "raw_label": 1,
+      "moscow_violation": 0,
+      "snow_tier_4": 1,
+      "borderline_eave_residue": true,
+      "category": "cleared_flat_roof_minor_railing_residue",
+      "note": "Worker post-clearing photo: >95% of flat roll-roofing completely bare; minor thin compacted crust flush under outer left railing."
+    }
+  },
+  "borderline_partial_or_rotated_ids": {
+    "0aa535cd": {
+      "raw_label": 1,
+      "moscow_violation": 1,
+      "snow_tier_4": 2,
+      "sideways_90deg": true,
+      "note": "Rotated 90-deg CCW without EXIF tag; left roof has blotchy scraped residue around skylights while right roof across street has thick white snowpack."
+    },
+    "0c745fe5": {
+      "raw_label": 1,
+      "moscow_violation": 1,
+      "snow_tier_4": 2,
+      "note": "Partially cleared low-slope roof retaining ~5-8cm unshoveled snow slabs across half the panels."
+    },
+    "b754e32d": {
+      "raw_label": 1,
+      "moscow_violation": 1,
+      "snow_tier_4": 2,
+      "note": "Partially cleared courtyard roof with thick white unshoveled snow bands remaining along panels and eaves."
+    },
+    "9b657747": {
+      "raw_label": 0,
+      "moscow_violation": 0,
+      "snow_tier_4": 0,
+      "facade_bottom_up": true,
+      "note": "13/10/2025 autumn bottom-up facade and drainpipe inspection photo; clear eave and zero icicles."
+    }
+  },
+  "confirmed_icicle_callout_ids": [
+    "6db77a82",
+    "92524a7c",
+    "fe048c13",
+    "68542f72",
+    "72850aa7",
+    "f63a27ac",
+    "de1f90c0",
+    "439f26f8",
+    "1878ec57",
+    "7619a7cb",
+    "301bad09",
+    "a267d49c"
+  ]
+}
