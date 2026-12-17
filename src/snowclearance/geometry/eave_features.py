@@ -440,9 +440,16 @@ def extract_roof_and_eave_features(
     green_excess = rf[..., 1] - np.maximum(rf[..., 0], rf[..., 2])
 
     roof_raw = valid & ((pred == 1) | (pred == 2)) & (p_bg <= cfg.max_roof_bg_prob)
-    if not has_roi and float(roof_raw.sum()) / max(int(valid.sum()), 1) < 0.015:
+    valid_px = max(int(valid.sum()), 1)
+    if not has_roi and float(roof_raw.sum()) / valid_px < 0.015:
         roof_raw = valid & ((p_clean + p_snow) >= 0.45) & (p_bg <= 0.45)
-    elif has_roi and float(roof_raw.sum()) / max(int(valid.sum()), 1) < 0.05:
+        if float(roof_raw.sum()) / valid_px < 0.015 and (vp == "on_roof" or has_callouts):
+            # Close-up on_roof / overcast callout fallback: relax bg cutoff while blocking smooth bright sky
+            sky_like = np.zeros((h, w), dtype=bool)
+            sky_h = int(0.22 * h)
+            sky_like[:sky_h, :] = (rel_lum[:sky_h, :] >= 0.84) & (gmag[:sky_h, :] <= 4.5)
+            roof_raw = valid & (~sky_like) & ((p_clean + p_snow) >= 0.22) & (p_bg <= 0.78)
+    elif has_roi and float(roof_raw.sum()) / valid_px < 0.05:
         # Customer explicitly outlined a distant/hazy roof: relax FPN bg cutoff inside the outline
         roof_raw = valid & ~((pred == 0) & (p_bg >= 0.82))
 

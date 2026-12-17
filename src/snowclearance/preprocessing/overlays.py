@@ -23,9 +23,9 @@ def _mask_aligned_glyphs(
         return out
 
     n, labels, stats, centers = cv2.connectedComponentsWithStats(binary_patch.astype(np.uint8))
-    max_gh = max(8, int(0.075 * full_h))
-    max_gw = max(8, int(0.075 * full_w))
-    max_ga = max(32, int(0.003 * full_h * full_w))
+    max_gh = max(8, int(0.13 * full_h))
+    max_gw = max(8, int(0.09 * full_w))
+    max_ga = max(32, int(0.008 * full_h * full_w))
 
     ids: list[int] = []
     for i in range(1, n):

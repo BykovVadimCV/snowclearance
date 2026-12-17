@@ -68,13 +68,22 @@ def _detect_callout_ice_columns(
         if sub_g.size < 80 or float(sub_cn.mean()) < 0.15:
             continue
 
-        # Signal: translucent/white ice pixels with vertical fluting (`|gx| > 1.3 * |gy|`)
-        vert_ice = sub_cn & (sub_g >= 92) & (sub_gx >= 9.0) & (sub_gx > 1.30 * (sub_gy + 2.0))
-        bright_cap = sub_cn & (sub_g >= 150)
+        # Signal: translucent/white ice pixels with vertical fluting (`|gx| > 1.25 * |gy|`)
+        p90_box = float(np.percentile(sub_g[sub_cn], 90))
+        bright_thresh = max(112.0, min(150.0, 0.72 * p90_box))
+        vert_ice = sub_cn & (sub_g >= 86) & (sub_gx >= 6.5) & (sub_gx > 1.25 * (sub_gy + 1.5))
+        bright_cap = sub_cn & (sub_g >= bright_thresh)
 
-        vert_frac = float(vert_ice.mean())
+        cn_px = max(int(sub_cn.sum()), 1)
+        vert_frac_box = float(vert_ice.mean())
+        vert_frac_cn = float(vert_ice.sum()) / float(cn_px)
+        bright_frac_cn = float(bright_cap.sum()) / float(cn_px)
         gx_gy_ratio = float(sub_gx[sub_cn].mean()) / max(float(sub_gy[sub_cn].mean()), 1.0)
-        if vert_frac >= 0.085 and gx_gy_ratio >= 1.22 and float(bright_cap.mean()) >= 0.04:
+        if (
+            (vert_frac_box >= 0.085 or (vert_frac_cn >= 0.14 and int(vert_ice.sum()) >= 16))
+            and gx_gy_ratio >= 1.18
+            and bright_frac_cn >= 0.08
+        ):
             ys_i, xs_i = np.nonzero(vert_ice | bright_cap)
             if len(xs_i) >= 12:
                 bx1 = ix1 + int(np.percentile(xs_i, 5))

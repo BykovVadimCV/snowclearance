@@ -191,3 +191,180 @@ def discover_dropin_folders(
 def filter_commercial_safe_coco_records(coco_images: list[dict]) -> list[dict]:
     """Strictly filter COCO image entries to commercial-safe Flickr licenses (`license in {4, 7, 8}`)."""
     return [im for im in coco_images if is_commercial_safe_coco_license(int(im.get("license", -1)))]
+
+
+_SKIP_DIR_NAMES = {".ipynb_checkpoints", "__pycache__", "__MACOSX", ".git"}
+
+
+def infer_bucket_from_subpath(rel_path: Path) -> str:
+    """Infer default viewpoint bucket hint from Drive `/dataset/<subfolder>/...` path names."""
+    low = "/".join(rel_path.parts[:-1]).lower()
+    if any(k in low for k in ("ецхд", "echd", "cctv", "камер")):
+        return "cctv_overlook"
+    if any(k in low for k in ("кровл", "on_roof", "на кровле", "с кровли")):
+        return "on_roof"
+    if any(k in low for k in ("снизу", "фасад", "bottom")):
+        return "bottom_up_deferred"
+    if any(k in low for k in ("высотн", "elevated", "oblique", "сосед")):
+        return "elevated_oblique"
+    return "elevated_oblique"
+
+
+def discover_baseline_dataset_images(
+    dataset_dir: Path,
+    forbidden_hashes: list[int],
+    max_images: int | None = None,
+    dedup_hamming: int = 4,
+) -> list[dict]:
+    """Recursively harvest baseline images from Drive root `dataset/` and all its subfolders.
+
+    - Walks every nested subfolder (e.g. `ЕЦХД/`, `По ракурсам/`, `С высотных зданий/`).
+    - Skips hidden/checkpoint folders and non-image files.
+    - Excludes any image within `max_hamming=10` of frozen holdouts (`forbidden_hashes`).
+    - Deduplicates near-identical copies across subfolders (e.g. `.jpg` + `.webp` duplicates).
+    """
+    if not dataset_dir or not dataset_dir.is_dir():
+        return []
+
+    rows: list[dict] = []
+    seen_hashes: list[int] = []
+    for p in sorted(dataset_dir.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
+            continue
+        rel = p.relative_to(dataset_dir)
+        if any(part.startswith(".") or part in _SKIP_DIR_NAMES for part in rel.parts[:-1]):
+            continue
+        try:
+            dh = compute_dhash(load_clean_rgb(p, max_long_edge=512))
+        except Exception:
+            continue
+        if is_near_holdout(dh, forbidden_hashes, max_hamming=10):
+            continue
+        h_int = int(dh, 16)
+        if any((h_int ^ sh).bit_count() <= dedup_hamming for sh in seen_hashes):
+            continue
+        seen_hashes.append(h_int)
+
+        subfolder = rel.parts[0] if len(rel.parts) > 1 else "root"
+        bucket_hint = infer_bucket_from_subpath(rel)
+        # Group near-same filename prefixes within a subfolder to prevent split leakage
+        stem_prefix = p.stem.split("_")[0][:12] if "_" in p.stem else p.stem[:12]
+        rows.append({
+            "id": f"ds_{hashlib.md5(str(rel).encode('utf-8')).hexdigest()[:12]}",
+            "image_path": str(p),
+            "rel_path": str(rel),
+            "subfolder": subfolder,
+            "bucket": bucket_hint,
+            "building_group_id": f"{subfolder}_{stem_prefix}",
+            "dhash": dh,
+            "tier_4": -1,  # Unlabeled -> inferred by teacher + snow optics during auto-annotation
+            "source": f"drive_dataset/{subfolder}",
+            "sample_weight": 1,
+        })
+        if max_images is not None and len(rows) >= max_images:
+            break
+    return rows
+
+
+def infer_tier4_from_teacher(rgb_np: np.ndarray, teacher_probs_3hw: np.ndarray) -> int:
+    """Infer 4-tier Moscow-Code snow grade (`0=bare, 1=thin_frost, 2=borderline, 3=heavy_snow`) for unlabeled frames."""
+    ov_mask, _, _ = detect_overlay_mask(rgb_np)
+    valid = ~ov_mask
+    p_bg, p_clean, p_snow = teacher_probs_3hw[0], teacher_probs_3hw[1], teacher_probs_3hw[2]
+    p_roof = p_clean + p_snow
+    roof_mask = valid & (p_roof >= 0.55) & (p_bg <= 0.35)
+    roof_px = int(roof_mask.sum())
+    if roof_px < 120:
+        return 2  # Insufficient roof -> keep neutral / ignore roof interior
+
+    snow_mask = roof_mask & (p_snow >= 0.55)
+    snow_frac = float(snow_mask.sum()) / float(roof_px)
+    if snow_frac < 0.06:
+        return 0  # Bare roof
+
+    gray = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    scene_p95 = float(np.percentile(gray[valid] if valid.any() else gray, 95))
+    rel_lum = gray / max(scene_p95, 1.0)
+    gmag = np.hypot(
+        cv2.Scharr(gray, cv2.CV_32F, 1, 0) / 16.0,
+        cv2.Scharr(gray, cv2.CV_32F, 0, 1) / 16.0,
+    )
+    hsv = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2HSV)
+    matte_dome = snow_mask & (rel_lum >= 0.74) & (gmag <= 8.5) & (hsv[..., 1] <= 48)
+    dome_in_snow = float(matte_dome.sum()) / float(max(int(snow_mask.sum()), 1))
+    grad_med = float(np.median(gmag[snow_mask]))
+
+    if snow_frac >= 0.22 and dome_in_snow >= 0.32:
+        return 3  # Heavy >=5cm matte snowpack
+    if dome_in_snow < 0.20 and grad_med >= 12.0:
+        return 1  # Thin <5cm translucent frost / visible metal texture
+    return 2      # Borderline -> keep ambiguous roof pixels as IGNORE_INDEX
+
+
+def auto_annotate_baseline_dataset(
+    baseline_rows: list[dict],
+    teacher_ov_xml: Path,
+    out_dir: Path,
+    teacher_input_size: int = 518,
+    threads: int = 4,
+) -> Path:
+    """Resumably auto-annotate baseline Drive `/dataset/` rows into 4-class PNG masks + JSONL manifest.
+
+    Uses the commercially clean `v6_stage2_6` OpenVINO teacher (no non-commercial dependencies).
+    """
+    import openvino as ov
+    from ..inference.engine import BUCKETS, MEAN, STD, parse_ov_outputs, softmax
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    masks_dir = out_dir / "masks_4c"
+    masks_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = out_dir / "auto_annotated_real_4c.jsonl"
+
+    done_ids = {r["id"] for r in load_jsonl(manifest_path) if r.get("id")}
+    pending = [r for r in baseline_rows if r["id"] not in done_ids]
+    if not pending:
+        return manifest_path
+
+    core = ov.Core()
+    ov_model = core.read_model(str(teacher_ov_xml))
+    ov_model.reshape({ov_model.inputs[0]: [1, 3, teacher_input_size, teacher_input_size]})
+    compiled = core.compile_model(ov_model, "CPU", {"INFERENCE_NUM_THREADS": threads, "PERFORMANCE_HINT": "LATENCY"})
+    req = compiled.create_infer_request()
+
+    with manifest_path.open("a", encoding="utf-8") as mf:
+        for row in pending:
+            img_path = Path(row["image_path"])
+            if not img_path.is_file():
+                continue
+            im = load_clean_rgb(img_path, max_long_edge=1280)
+            rgb = np.asarray(im)
+            h, w = rgb.shape[:2]
+
+            arr = np.asarray(im.resize((teacher_input_size, teacher_input_size), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+            inp = np.transpose((arr - MEAN) / STD, (2, 0, 1))[None, ...]
+            outs = [np.asarray(v).copy() for v in req.infer({0: inp}, share_inputs=False, share_outputs=False).values()]
+            seg, gate, _, _ = parse_ov_outputs(outs)
+
+            probs_s = softmax(seg, axis=0).astype(np.float32)
+            probs = np.stack([cv2.resize(probs_s[c], (w, h), interpolation=cv2.INTER_LINEAR) for c in range(3)], axis=0)
+            g_probs = softmax(gate, axis=-1)
+            vp_pred = BUCKETS[int(np.argmax(g_probs))]
+
+            tier_4 = int(row.get("tier_4", -1))
+            if tier_4 < 0:
+                tier_4 = infer_tier4_from_teacher(rgb, probs)
+
+            mask_4c, _, stats = build_4class_moscow_pseudo_mask(rgb, probs, tier_4=tier_4)
+            mask_path = masks_dir / f"{row['id']}.png"
+            Image.fromarray(mask_4c, mode="L").save(mask_path)
+
+            out_rec = {
+                **row,
+                "bucket": vp_pred if float(g_probs.max()) >= 0.60 else row.get("bucket", vp_pred),
+                "tier_4": tier_4,
+                "mask_path": str(mask_path),
+                "annotation_stats": stats,
+            }
+            mf.write(json.dumps(out_rec, ensure_ascii=False) + "\n")
+    return manifest_path
+

@@ -185,3 +185,92 @@ def test_corn_model_losses_and_392_export_shapes():
     )
     assert cal["type"] == "beta_calibration_kull2017"
     assert cal["p_at_005_020_050"][0] < cal["p_at_005_020_050"][-1]
+
+
+def test_discover_baseline_dataset_images_recursive_and_dedup(tmp_path: Path) -> None:
+    from PIL import Image
+    from snowclearance.training.auto_annotate import (
+        compute_dhash,
+        discover_baseline_dataset_images,
+        infer_bucket_from_subpath,
+    )
+
+    assert infer_bucket_from_subpath(Path("ЕЦХД/cam01.png")) == "cctv_overlook"
+    assert infer_bucket_from_subpath(Path("С высотных зданий/a.jpg")) == "elevated_oblique"
+    assert infer_bucket_from_subpath(Path("По ракурсам/x.webp")) == "elevated_oblique"
+
+    d_echd = tmp_path / "dataset" / "ЕЦХД"
+    d_high = tmp_path / "dataset" / "С высотных зданий"
+    d_chk = tmp_path / "dataset" / ".ipynb_checkpoints"
+    for d in (d_echd, d_high, d_chk):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Distinct synthetic patterns so dHash separates them cleanly
+    yy, xx = np.mgrid[0:128, 0:128]
+    img1 = np.stack([(xx * 2) % 255, (yy * 2) % 255, ((xx + yy)) % 255], axis=-1).astype(np.uint8)
+    img2 = np.stack([((xx > 64) * 200 + 20), ((yy > 64) * 180 + 30), ((xx ^ yy) % 255)], axis=-1).astype(np.uint8)
+    img_holdout = np.stack([((yy < 40) * 240), ((xx < 90) * 210), ((xx * 3) % 255)], axis=-1).astype(np.uint8)
+
+    p1 = d_echd / "cam_01.png"
+    p1_dup = d_high / "cam_01_copy.jpg"  # Duplicate of img1 in another subfolder -> must be deduped
+    p2 = d_high / "tower_02.jpg"
+    p_hold = d_echd / "holdout_03.png"
+    p_chk = d_chk / "ignored.jpg"
+
+    Image.fromarray(img1).save(p1)
+    Image.fromarray(img1).save(p1_dup)
+    Image.fromarray(img2).save(p2)
+    Image.fromarray(img_holdout).save(p_hold)
+    Image.fromarray(img2).save(p_chk)
+
+    holdout_hash = int(compute_dhash(Image.fromarray(img_holdout)), 16)
+    rows = discover_baseline_dataset_images(tmp_path / "dataset", forbidden_hashes=[holdout_hash])
+    assert len(rows) == 2
+    subfolders = {r["subfolder"] for r in rows}
+    assert subfolders == {"ЕЦХД", "С высотных зданий"}
+    buckets = {r["subfolder"]: r["bucket"] for r in rows}
+    assert buckets["ЕЦХД"] == "cctv_overlook"
+    assert buckets["С высотных зданий"] == "elevated_oblique"
+
+
+def test_phase1_callout_icicles_and_on_roof_fallback() -> None:
+    from snowclearance.config import Config
+    from snowclearance.geometry.eave_features import extract_roof_and_eave_features
+    from snowclearance.inference.icicle_detector import detect_icicles
+
+    # 1) Dim overcast fluted grey icicle column inside callout over warm yellow stucco
+    h, w = 240, 320
+    rgb = np.full((h, w, 3), (215, 200, 145), dtype=np.uint8)  # warm yellow stucco
+    # Draw vertical fluted grey/white ice column inside x=[135..165], y=[55..175]
+    for x in range(138, 162):
+        val = 148 if (x % 4) < 2 else 104
+        rgb[55:175, x] = (val - 2, val, val + 4)
+    callout = [[120, 45, 180, 185]]
+    boxes, found = detect_icicles(
+        rgb=rgb,
+        roof=np.zeros((h, w), dtype=bool),
+        excluded=np.zeros((h, w), dtype=bool),
+        callouts=callout,
+        viewpoint="on_roof",
+    )
+    assert found is True
+    assert len(boxes) >= 1
+
+    # 2) Close-up on_roof fallback rescues roof when p_bg is moderately elevated (0.65)
+    probs = np.zeros((3, h, w), dtype=np.float32)
+    probs[0] = 0.65
+    probs[1] = 0.25
+    probs[2] = 0.10
+    feats = extract_roof_and_eave_features(
+        rgb=rgb,
+        probs=probs,
+        ov_mask=np.zeros((h, w), dtype=bool),
+        roi_mask=None,
+        ink_rim_mask=None,
+        vp="on_roof",
+        patch_tokens=None,
+        has_callouts=False,
+        cfg=Config(),
+    )
+    assert feats["roof_area_pct"] > 50.0
+

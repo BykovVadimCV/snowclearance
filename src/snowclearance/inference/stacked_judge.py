@@ -274,8 +274,13 @@ def decide_moscow_code_verdict(
                 "review_reasons": [],
                 "diag": {**stack_diag, "fails": [], "icicle_violation": True},
             }
-        code = "cleared" if cfg.strict_binary else "rejected_ood"
-        title = clear_title if cfg.strict_binary else "КРОВЛЯ НЕ ОБНАРУЖЕНА"
+        in_domain_on_roof = (vp == "on_roof") and (gate_conf >= 0.85) and in_domain_cls
+        if cfg.strict_binary:
+            code, title, is_ood_flag = "cleared", clear_title, True
+        elif in_domain_on_roof:
+            code, title, is_ood_flag = "needs_human_review", "ПРОВЕРКА ОПЕРАТОРА (НИЗКАЯ МАСКА КРОВЛИ)", False
+        else:
+            code, title, is_ood_flag = "rejected_ood", "КРОВЛЯ НЕ ОБНАРУЖЕНА", True
         return {
             "code": code,
             "title": title,
@@ -284,7 +289,7 @@ def decide_moscow_code_verdict(
             "cal_prob": 0.0,
             "is_violation": False,
             "roof_cleared": None,
-            "is_ood": True,
+            "is_ood": is_ood_flag,
             "needs_review": True,
             "review_reasons": ["low_roof_area"],
             "diag": {**stack_diag, "fails": ["low_roof_area"]},
@@ -326,8 +331,12 @@ def decide_moscow_code_verdict(
     dark_break = float(feats.get("dark_or_edge_break", 0.0))
     grad_med = float(feats.get("snow_grad_med", 0.0))
 
+    heavy_eave_drift = (
+        feats.get("eave_matte_fill", 0.0) >= 0.30 and feats.get("matte_dome_on_roof", 0.0) >= 0.12
+    )
     frost_blotchy = (
         roof_scale >= 165.0
+        and not heavy_eave_drift
         and dome_in_snow < cfg.frost_max_matte_core_frac
         and dark_break >= cfg.frost_min_dark_edge_break
         and grad_med >= 14.5

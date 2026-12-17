@@ -69,5 +69,6 @@ class Phase2TrainConfig:
     cpu_threads: int = 4
 
     # Optional paths (resolved at runtime in Colab or local CLI)
+    baseline_dataset_dir: Path | None = None
     warm_start_ckpt: Path | None = None
     output_dir: Path = Path("out/phase2")
