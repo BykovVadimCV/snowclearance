@@ -1,0 +1,321 @@
+"""4-Tier ROI & 5-Signal Customer-ROI vs. Inspector-Callout Disambiguator.
+
+Fixes Defect C-03:
+  1) Uses raw chromatic-excess strokes + `cv2.RETR_CCOMP` inner-hole contours WITHOUT `cv2.convexHull`,
+     preserving concave L/U-shaped customer roof polygons (`2be7be52`, `6b50c7db`) and blurry CCTV boxes (`68542f72`, `1878ec57`).
+  2) Closes viewport-border-clipped outlines (`6b737688` touching PTZ sidebar, `42353c0c` touching frame edge).
+  3) Restricts inspector defect callouts strictly to axis-aligned rectangles (`is_axis_box`) while accepting
+     non-rectangular customer polygons/lassos even when distant CCTV FPN roof recall is low.
+"""
+from __future__ import annotations
+
+import cv2
+import numpy as np
+
+
+def apply_soft_eave_ring(roi_mask: np.ndarray, soft_eave_frac: float) -> np.ndarray:
+    k = max(5, int(round(min(roi_mask.shape) * soft_eave_frac)))
+    inner = cv2.erode(
+        roi_mask.astype(np.uint8),
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)),
+        iterations=1,
+    )
+    ring = roi_mask & (inner == 0)
+    return ring if ring.any() else roi_mask
+
+
+def _axis_aligned_rect_score(poly_area: float, cnt: np.ndarray, bw: int, bh: int) -> tuple[float, float]:
+    bbox_area = float(max(bw * bh, 1))
+    rect_ratio = poly_area / bbox_area
+    (_, _), (rw, rh), angle = cv2.minAreaRect(cnt)
+    min_rect_ratio = poly_area / float(max(rw * rh, 1.0))
+    ang_mod = abs(angle) % 90.0
+    axis_dev = min(ang_mod, 90.0 - ang_mod)
+    return max(rect_ratio, min_rect_ratio if axis_dev <= 4.5 else rect_ratio), axis_dev
+
+
+def _bbox_iou(a: list[int], b: list[int]) -> float:
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
+    inter = float(iw * ih)
+    if inter <= 0:
+        return 0.0
+    area_a = float(max((a[2] - a[0]) * (a[3] - a[1]), 1))
+    area_b = float(max((b[2] - b[0]) * (b[3] - b[1]), 1))
+    return inter / (area_a + area_b - inter)
+
+
+def _dedup_boxes(boxes: list[list[int]], iou_thresh: float = 0.50) -> list[list[int]]:
+    kept: list[list[int]] = []
+    for box in sorted(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True):
+        if all(_bbox_iou(box, prev) < iou_thresh for prev in kept):
+            kept.append(box)
+    return kept
+
+
+def _bridge_viewport_border_contacts(closed_u8: np.ndarray, active_box: tuple[int, int, int, int]) -> np.ndarray:
+    """If a single connected stroke touches two points on the same viewport edge, bridge along that edge."""
+    vx0, vy0, vx1, vy1 = active_box
+    out = closed_u8.copy()
+    margin = 6
+    n, lbls, stats, _ = cv2.connectedComponentsWithStats(closed_u8)
+    h, w = closed_u8.shape
+    for cid in range(1, n):
+        if int(stats[cid, cv2.CC_STAT_AREA]) < 120:
+            continue
+        comp = lbls == cid
+        # Left viewport edge
+        ys_l = np.flatnonzero(comp[:, vx0 : min(w, vx0 + margin)].any(axis=1))
+        if len(ys_l) >= 2 and (ys_l[-1] - ys_l[0]) >= 25:
+            out[ys_l[0] : ys_l[-1] + 1, vx0 : min(w, vx0 + 2)] = 1
+        # Right viewport edge
+        ys_r = np.flatnonzero(comp[:, max(0, vx1 - margin) : vx1].any(axis=1))
+        if len(ys_r) >= 2 and (ys_r[-1] - ys_r[0]) >= 25:
+            out[ys_r[0] : ys_r[-1] + 1, max(0, vx1 - 2) : vx1] = 1
+        # Bottom viewport edge
+        xs_b = np.flatnonzero(comp[max(0, vy1 - margin) : vy1, :].any(axis=0))
+        if len(xs_b) >= 2 and (xs_b[-1] - xs_b[0]) >= 25:
+            out[max(0, vy1 - 2) : vy1, xs_b[0] : xs_b[-1] + 1] = 1
+        # Top viewport edge
+        xs_t = np.flatnonzero(comp[vy0 : min(h, vy0 + margin), :].any(axis=0))
+        if len(xs_t) >= 2 and (xs_t[-1] - xs_t[0]) >= 25:
+            out[vy0 : min(h, vy0 + 2), xs_t[0] : xs_t[-1] + 1] = 1
+    return out
+
+
+def resolve_roi_and_callouts(
+    rgb: np.ndarray,
+    fpn_roof_mask: np.ndarray,
+    explicit_polygon: list[list[float]] | None,
+    camera_roi_polygon: list[list[float]] | None,
+    use_auto_roi: bool,
+    roof_type: str,
+    input_size: int,
+    soft_eave_frac: float,
+    top_bar_h: int = 0,
+    ov_mask: np.ndarray | None = None,
+) -> dict:
+    h, w = rgb.shape[:2]
+    img_area = float(h * w)
+    total_fpn_roof = max(int(fpn_roof_mask.sum()), 1)
+
+    for src_tag, poly_in in (
+        ("tier1_api_polygon", explicit_polygon),
+        ("tier1_camera_registry", camera_roi_polygon),
+    ):
+        if poly_in and len(poly_in) >= 3:
+            poly = np.asarray(poly_in, dtype=np.int32).reshape(-1, 1, 2)
+            poly[..., 0] = np.clip(poly[..., 0], 0, w - 1)
+            poly[..., 1] = np.clip(poly[..., 1], 0, h - 1)
+            m = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(m, [poly], 1)
+            mask = m > 0
+            if mask.any():
+                if roof_type == "soft":
+                    mask = apply_soft_eave_ring(mask, soft_eave_frac)
+                return {
+                    "roi_mask": mask,
+                    "roi_poly": poly.reshape(-1, 2).tolist(),
+                    "roi_source": src_tag,
+                    "ink_rim_mask": np.zeros((h, w), dtype=bool),
+                    "inspector_callout_boxes_xyxy": [],
+                }
+
+    if not use_auto_roi:
+        return {
+            "roi_mask": None,
+            "roi_poly": None,
+            "roi_source": "full_frame_fpn",
+            "ink_rim_mask": np.zeros((h, w), dtype=bool),
+            "inspector_callout_boxes_xyxy": [],
+        }
+
+    rf = rgb.astype(np.int16)
+    R, G, B = rf[..., 0], rf[..., 1], rf[..., 2]
+
+    zone = np.ones((h, w), dtype=bool)
+    if top_bar_h > 0:
+        zone[: min(h, top_bar_h + 2), :] = False
+    if ov_mask is not None:
+        # Compute active non-sidebar viewport bounding box (handles PTZ UI frames like 6b737688)
+        active = ~ov_mask
+        ys_a, xs_a = np.nonzero(active)
+        active_box = (
+            (int(xs_a.min()), int(ys_a.min()), int(xs_a.max()) + 1, int(ys_a.max()) + 1)
+            if len(xs_a) > 0
+            else (0, top_bar_h, w, h)
+        )
+    else:
+        active_box = (0, top_bar_h, w, h)
+
+    # Pure chromatic excess (no gradient cutoff that shatters blurry 1-2px or flat-interior thick strokes;
+    # solid colored objects like shovels/PPE/brick walls are rejected by G-B hue & hollow-core checks below)
+    red_color = (R >= 125) & (R - np.maximum(G, B) >= 48) & ((G - B) <= 36) & ((B - G) <= 44)
+    mag_color = ((np.minimum(R, B) - G) >= 34) & (R >= 105) & (B >= 105)
+    cyan_color = ((np.minimum(G, B) - R) >= 36) & (B >= 110) & (G >= 98)
+
+    close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    grow_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    candidates: list[dict] = []
+
+    for cname, raw_col in (("red", red_color), ("magenta", mag_color), ("cyan", cyan_color)):
+        st = raw_col & zone
+        if int(st.sum()) < 45:
+            continue
+        closed = cv2.morphologyEx(st.astype(np.uint8), cv2.MORPH_CLOSE, close_k)
+        bridged = _bridge_viewport_border_contacts(closed, active_box)
+
+        padded = cv2.copyMakeBorder(bridged, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+        cnts, hier = cv2.findContours(padded, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        if not cnts or hier is None:
+            continue
+
+        near = cv2.dilate(bridged, np.ones((11, 11), np.uint8))
+        seen_bboxes: list[list[int]] = []
+
+        order = [i for i in range(len(cnts)) if hier[0][i][3] >= 0] + [
+            i for i in range(len(cnts)) if hier[0][i][3] < 0
+        ]
+
+        for idx in order:
+            is_hole = hier[0][idx][3] >= 0
+            cnt = cnts[idx] - 1
+            cnt[..., 0] = np.clip(cnt[..., 0], 0, w - 1)
+            cnt[..., 1] = np.clip(cnt[..., 1], 0, h - 1)
+
+            raw_area = float(cv2.contourArea(cnt))
+            if not (0.002 * img_area <= raw_area <= 0.88 * img_area):
+                continue
+
+            fill = np.zeros((h, w), dtype=np.uint8)
+            cv2.drawContours(fill, [cnt], -1, 1, thickness=-1)
+            if is_hole:
+                fill = cv2.dilate(fill, grow_k, iterations=1)
+            fill_b = fill > 0
+            poly_area = float(fill_b.sum())
+            area_frac = poly_area / img_area
+            if not (0.002 <= area_frac <= 0.88):
+                continue
+
+            c_ext, _ = cv2.findContours(fill, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if not c_ext:
+                continue
+            poly_cnt = max(c_ext, key=cv2.contourArea)
+            x, y, bw, bh = cv2.boundingRect(poly_cnt)
+            bbox = [int(x), int(y), int(x + bw), int(y + bh)]
+            if any(_bbox_iou(bbox, sb) > 0.80 for sb in seen_bboxes):
+                continue
+
+            # Hollow-outline verification (blocks solid red shovels, signs, vehicles, brick walls)
+            stroke_density = float((st & fill_b).sum()) / max(poly_area, 1.0)
+            perim = max(float(cv2.arcLength(poly_cnt, True)), 1.0)
+            approx = cv2.approxPolyDP(poly_cnt, 0.012 * perim, True)
+            ring_cnt = poly_cnt if is_hole else approx
+            ring_u8 = cv2.drawContours(np.zeros((h, w), np.uint8), [ring_cnt], -1, 1, 1)
+            perim_cov = float(near[ring_u8 > 0].mean()) if (ring_u8 > 0).any() else 0.0
+
+            min_cov = 0.55 if is_hole else 0.68
+            if stroke_density > 0.38 or perim_cov < min_cov:
+                continue
+
+            core = cv2.erode(fill, np.ones((15, 15), np.uint8)) > 0
+            if core.any() and float(raw_col[core].mean()) > 0.06:
+                continue
+
+            seen_bboxes.append(bbox)
+            aspect = float(bw) / float(max(bh, 1))
+            rect_ratio, axis_dev = _axis_aligned_rect_score(poly_area, poly_cnt, bw, bh)
+            roof_in_roi = int((fill_b & fpn_roof_mask).sum())
+            roof_overlap = float(roof_in_roi) / max(poly_area, 1.0)
+            roof_frame_frac = float(roof_in_roi) / img_area
+            roof_capture_frac = float(roof_in_roi) / float(total_fpn_roof)
+
+            candidates.append({
+                "cname": cname,
+                "is_hole": is_hole,
+                "approx": approx,
+                "fill_b": fill_b,
+                "ring_u8": ring_u8,
+                "poly_area": poly_area,
+                "area_frac": area_frac,
+                "perim": perim,
+                "perim_cov": perim_cov,
+                "bbox": bbox,
+                "aspect": aspect,
+                "rect_ratio": rect_ratio,
+                "axis_dev": axis_dev,
+                "roof_in_roi": roof_in_roi,
+                "roof_overlap": roof_overlap,
+                "roof_frame_frac": roof_frame_frac,
+                "roof_capture_frac": roof_capture_frac,
+            })
+
+    # Tier 3: Inspector Callouts are strictly axis-aligned UI rectangles; non-rectangular polygons are customer ROIs
+    n_small_axis_boxes = sum(
+        1 for c in candidates if c["rect_ratio"] >= 0.85 and c["axis_dev"] <= 4.5 and c["area_frac"] < 0.15
+    )
+    callout_boxes: list[list[int]] = []
+    roof_roi_cands: list[tuple[float, dict]] = []
+
+    for c in candidates:
+        is_axis_box = (c["rect_ratio"] >= 0.85) and (c["axis_dev"] <= 4.5)
+        is_sliver = (c["aspect"] < 0.55) or (c["aspect"] > 4.6 and c["area_frac"] < 0.28)
+        captures_roof = (
+            (c["roof_overlap"] >= 0.16 and c["roof_frame_frac"] >= 0.008)
+            or (c["roof_frame_frac"] >= 0.022)
+            or (c["roof_capture_frac"] >= 0.25 and c["roof_frame_frac"] >= 0.006)
+        )
+
+        # Inspector callout rules (axis-aligned rectangles around drainpipes, icicles, cornice overhangs)
+        is_callout = is_axis_box and (
+            c["area_frac"] < 0.09
+            or is_sliver
+            or (n_small_axis_boxes >= 2 and c["area_frac"] < 0.16)
+            or (c["roof_overlap"] < 0.22 and c["area_frac"] < 0.22)
+        )
+
+        if is_callout:
+            callout_boxes.append(c["bbox"])
+            continue
+
+        # Customer target-roof outline:
+        #   - Freehand/polygonal outlines (`not is_axis_box`) are accepted with `area_frac >= 0.013` & any credible roof
+        #   - Large axis-aligned target boxes (`180da0aa`) require `area_frac >= 0.10` and `captures_roof`
+        valid_customer_roi = (
+            c["area_frac"] >= 0.013
+            and (0.25 <= c["aspect"] <= 7.5)
+            and (captures_roof or (not is_axis_box and c["is_hole"] and c["area_frac"] >= 0.013 and c["roof_in_roi"] >= 50))
+        )
+        if valid_customer_roi:
+            poly_bonus = 1.30 if not is_axis_box else 0.90
+            hole_bonus = 1.15 if c["is_hole"] else 1.0
+            score = (c["roof_in_roi"] + 0.25 * c["poly_area"]) * c["perim_cov"] * poly_bonus * hole_bonus
+            roof_roi_cands.append((score, c))
+
+    callout_boxes = _dedup_boxes(callout_boxes)
+
+    if not roof_roi_cands:
+        return {
+            "roi_mask": None,
+            "roi_poly": None,
+            "roi_source": "full_frame_fpn_callouts_ignored" if callout_boxes else "full_frame_fpn",
+            "ink_rim_mask": np.zeros((h, w), dtype=bool),
+            "inspector_callout_boxes_xyxy": callout_boxes,
+        }
+
+    _, best = max(roof_roi_cands, key=lambda pair: pair[0])
+    ink_rim = cv2.dilate(best["ring_u8"], np.ones((5, 5), np.uint8)) > 0
+    interior = best["fill_b"] & (~ink_rim)
+    eff_mask = interior if interior.any() else best["fill_b"]
+    if roof_type == "soft":
+        eff_mask = apply_soft_eave_ring(eff_mask, soft_eave_frac)
+    poly_pts = best["approx"].reshape(-1, 2).astype(int).tolist()
+
+    return {
+        "roi_mask": eff_mask,
+        "roi_poly": poly_pts,
+        "roi_source": f"tier2_customer_{best['cname']}",
+        "ink_rim_mask": ink_rim,
+        "inspector_callout_boxes_xyxy": callout_boxes,
+    }
