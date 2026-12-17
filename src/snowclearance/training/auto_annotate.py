@@ -408,6 +408,8 @@ def auto_annotate_baseline_dataset(
 
     Uses the commercially clean `v6_stage2_6` OpenVINO teacher (no non-commercial dependencies).
     """
+    import os
+    from concurrent.futures import ThreadPoolExecutor
     import openvino as ov
     from ..inference.engine import BUCKETS, MEAN, STD, parse_ov_outputs, softmax
 
@@ -421,34 +423,42 @@ def auto_annotate_baseline_dataset(
     if not pending:
         return manifest_path
 
+    eff_threads = max(threads, os.cpu_count() or threads)
     core = ov.Core()
     ov_model = core.read_model(str(teacher_ov_xml))
     ov_model.reshape({ov_model.inputs[0]: [1, 3, teacher_input_size, teacher_input_size]})
-    compiled = core.compile_model(ov_model, "CPU", {"INFERENCE_NUM_THREADS": threads, "PERFORMANCE_HINT": "LATENCY"})
+    compiled = core.compile_model(ov_model, "CPU", {"INFERENCE_NUM_THREADS": eff_threads, "PERFORMANCE_HINT": "LATENCY"})
     req = compiled.create_infer_request()
 
-    it = pending
-    if show_progress:
+    def _load_one(row: dict):
+        img_path = Path(row["image_path"])
+        if not img_path.is_file():
+            return row, None, None
         try:
-            from tqdm.auto import tqdm
-            it = tqdm(pending, desc="4-class auto-annotating", unit="img")
-        except Exception:
-            pass
-
-    with manifest_path.open("a", encoding="utf-8") as mf:
-        for idx, row in enumerate(it, start=1):
-            img_path = Path(row["image_path"])
-            if not img_path.is_file():
-                continue
-            try:
-                im = load_clean_rgb(img_path, max_long_edge=1280)
-            except Exception:
-                continue
+            im = load_clean_rgb(img_path, max_long_edge=1280)
             rgb = np.asarray(im)
-            h, w = rgb.shape[:2]
-
-            arr = np.asarray(im.resize((teacher_input_size, teacher_input_size), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+            arr = (
+                np.asarray(im.resize((teacher_input_size, teacher_input_size), Image.Resampling.BILINEAR), dtype=np.float32)
+                / 255.0
+            )
             inp = np.transpose((arr - MEAN) / STD, (2, 0, 1))[None, ...]
+            return row, rgb, inp
+        except Exception:
+            return row, None, None
+
+    with ThreadPoolExecutor(max_workers=8) as pool, manifest_path.open("a", encoding="utf-8") as mf:
+        stream = pool.map(_load_one, pending, chunksize=4)
+        if show_progress:
+            try:
+                from tqdm.auto import tqdm
+                stream = tqdm(stream, total=len(pending), desc="4-class auto-annotating", unit="img")
+            except Exception:
+                pass
+
+        for idx, (row, rgb, inp) in enumerate(stream, start=1):
+            if rgb is None or inp is None:
+                continue
+            h, w = rgb.shape[:2]
             outs = [np.asarray(v).copy() for v in req.infer({0: inp}, share_inputs=False, share_outputs=False).values()]
             seg, gate, _, _ = parse_ov_outputs(outs)
 
