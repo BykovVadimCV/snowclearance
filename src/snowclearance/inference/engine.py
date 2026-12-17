@@ -1,0 +1,392 @@
+"""Thread-safe OpenVINO CPU inference engine for SnowClearance Phase 1."""
+from __future__ import annotations
+
+import ctypes
+import gc
+import hashlib
+import io
+import json
+import os
+import threading
+import time
+from pathlib import Path
+
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+
+import cv2
+import numpy as np
+from PIL import Image, ImageOps
+
+from ..config import Config
+from ..geometry.eave_features import extract_roof_and_eave_features
+from ..geometry.roi_router import resolve_roi_and_callouts
+from ..preprocessing.overlays import detect_overlay_mask
+from .evidence_renderer import render_evidence_jpeg
+from .icicle_detector import detect_icicles
+from .stacked_judge import Calibrator, Phase1StackedJudge, decide_moscow_code_verdict
+
+MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+BUCKETS = [
+    "on_roof",
+    "cctv_overlook",
+    "elevated_oblique",
+    "bottom_up_deferred",
+    "junk_ood",
+]
+NUM_GATE_CLASSES = len(BUCKETS)
+
+BUCKET_RU = {
+    "on_roof": "С кровли",
+    "cctv_overlook": "Камера CCTV",
+    "elevated_oblique": "С соседнего здания",
+    "bottom_up_deferred": "Снизу (фасад/свесы)",
+    "junk_ood": "Нерелевантный кадр",
+}
+
+try:
+    _MALLOC_TRIM = ctypes.CDLL("libc.so.6").malloc_trim
+except Exception:
+    _MALLOC_TRIM = None
+
+
+def trim_rss() -> None:
+    gc.collect()
+    if _MALLOC_TRIM is not None:
+        try:
+            _MALLOC_TRIM(0)
+        except Exception:
+            pass
+
+
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
+    e = np.exp(x - np.max(x, axis=axis, keepdims=True))
+    return e / np.sum(e, axis=axis, keepdims=True)
+
+
+def parse_ov_outputs(
+    outs: list[np.ndarray],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Disambiguate 2-, 3-, and 4-output OpenVINO IRs strictly by explicit tensor shapes."""
+    seg = next(a for a in outs if a.ndim == 4 and a.shape[1] <= 8)[0]
+    gate = next(a for a in outs if a.ndim == 2 and a.shape[-1] == NUM_GATE_CLASSES)[0]
+    cls_emb = next((a[0] for a in outs if a.ndim == 2 and a.shape[-1] > NUM_GATE_CLASSES), None)
+    patch_tokens = next((a[0] for a in outs if a.ndim == 4 and a.shape[1] > 16), None)
+    return seg, gate, cls_emb, patch_tokens
+
+
+def load_rgb_bytes(raw_bytes: bytes, max_long_edge: int = 1280) -> Image.Image:
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes)))
+    if im.mode != "RGB":
+        im = im.convert("RGB")
+    w, h = im.size
+    if max_long_edge and max(w, h) > max_long_edge:
+        s = max_long_edge / max(w, h)
+        im = im.resize((round(w * s), round(h * s)), Image.Resampling.LANCZOS)
+    return im
+
+
+class RoofCheckEngine:
+    def __init__(self, cfg: Config | None = None, infer_request=None):
+        self.cfg = cfg or Config()
+        self._infer_lock = threading.Lock()
+        self.calibrator = Calibrator(
+            self.cfg.cal_json, default_override_pct=self.cfg.roof_area_gate_override_pct
+        )
+        self.stacked_judge = Phase1StackedJudge(self.cfg.stacked_judge_json)
+        self.camera_rois: dict[str, list[list[float]]] = {}
+        if self.cfg.camera_rois_json and self.cfg.camera_rois_json.is_file():
+            self.camera_rois = json.loads(self.cfg.camera_rois_json.read_text(encoding="utf-8"))
+
+        self.requests_served = 0
+        self.last_request_ts = time.time()
+        self.pcore_mode = "mock"
+        self.model_sha256 = "mock"
+        self.xml_sha256 = "mock"
+        self.bundle_verified = False
+        self.model_bin_mb = 0.0
+        self.ir_outputs = 0
+        self.compiled = None
+
+        if infer_request is not None:
+            self.req = infer_request
+            return
+
+        if not self.cfg.model_xml.is_file():
+            raise FileNotFoundError(f"OpenVINO model not found: {self.cfg.model_xml}")
+
+        bin_path = self.cfg.model_xml.with_suffix(".bin")
+        self.xml_sha256 = file_sha256(self.cfg.model_xml)
+        self.model_sha256 = file_sha256(bin_path if bin_path.is_file() else self.cfg.model_xml)
+        self.model_bin_mb = round(bin_path.stat().st_size / 1048576.0, 2) if bin_path.is_file() else 0.0
+        self._verify_bundle_if_configured()
+
+        import openvino as ov
+
+        core = ov.Core()
+        ov_model = core.read_model(str(self.cfg.model_xml))
+        ov_model.reshape({ov_model.inputs[0]: [1, 3, self.cfg.input_size, self.cfg.input_size]})
+        self.ir_outputs = len(ov_model.outputs)
+
+        base_props: dict[str, object] = {
+            "INFERENCE_NUM_THREADS": self.cfg.threads,
+            "PERFORMANCE_HINT": "LATENCY",
+            "NUM_STREAMS": "1",
+        }
+        if self.cfg.enable_cpu_pinning:
+            base_props["ENABLE_CPU_PINNING"] = "YES"
+
+        try:
+            core.set_property("CPU", {"CPU_RUNTIME_CACHE_CAPACITY": self.cfg.cpu_cache_capacity})
+        except Exception:
+            pass
+
+        compiled = None
+        if self.cfg.pcore_only:
+            try:
+                pcore_props = {
+                    **base_props,
+                    "SCHEDULING_CORE_TYPE": "PCORE_ONLY",
+                    "ENABLE_HYPER_THREADING": "NO",
+                }
+                compiled = core.compile_model(ov_model, "CPU", pcore_props)
+                self.pcore_mode = "PCORE_ONLY"
+            except Exception:
+                compiled = None
+        if compiled is None:
+            compiled = core.compile_model(ov_model, "CPU", base_props)
+            self.pcore_mode = "ANY_CORE"
+
+        self.compiled = compiled
+        self.req = compiled.create_infer_request()
+        dummy = np.zeros((1, 3, self.cfg.input_size, self.cfg.input_size), dtype=np.float32)
+        with self._infer_lock:
+            for _ in range(2):
+                self.req.infer({0: dummy}, share_inputs=False, share_outputs=False)
+
+    def _verify_bundle_if_configured(self) -> None:
+        mpath = self.cfg.bundle_manifest_json
+        if not mpath or not mpath.is_file():
+            return
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        arts = manifest.get("artifacts") or {}
+        exp_xml = (arts.get("model_xml") or {}).get("sha256")
+        exp_bin = (arts.get("model_bin") or {}).get("sha256")
+        ok = (exp_xml == self.xml_sha256) and (exp_bin == self.model_sha256)
+        self.bundle_verified = bool(ok)
+        if self.cfg.verify_bundle_hashes and not ok:
+            raise RuntimeError("OpenVINO XML/BIN SHA-256 mismatch against bundle_manifest.sha256.json")
+
+    def release_idle_memory_if_needed(self) -> None:
+        if (
+            self.compiled is not None
+            and self.cfg.release_memory_idle_s > 0
+            and (time.time() - self.last_request_ts) >= self.cfg.release_memory_idle_s
+        ):
+            with self._infer_lock:
+                try:
+                    self.compiled.release_memory()
+                except Exception:
+                    pass
+            trim_rss()
+
+    def inspect(
+        self,
+        raw_bytes: bytes,
+        task_id: str | None = None,
+        roof_type: str = "hard",
+        camera_id: str | None = None,
+        roi_polygon: list[list[float]] | None = None,
+        use_auto_roi: bool | None = None,
+        return_visual: bool = False,
+    ) -> tuple[dict, bytes | None]:
+        t0 = time.perf_counter()
+        self.last_request_ts = time.time()
+        roof_type = "soft" if (roof_type or "hard").strip().lower() == "soft" else "hard"
+        if use_auto_roi is None:
+            use_auto_roi = self.cfg.default_use_auto_roi
+
+        im = load_rgb_bytes(raw_bytes, max_long_edge=self.cfg.max_long_edge)
+        rgb = np.asarray(im)
+        h, w = rgb.shape[:2]
+
+        ov_mask, is_cctv, top_bar_h = detect_overlay_mask(rgb)
+        arr = (
+            np.asarray(
+                im.resize((self.cfg.input_size, self.cfg.input_size), Image.Resampling.BILINEAR),
+                dtype=np.float32,
+            )
+            / 255.0
+        )
+        inp = np.transpose((arr - MEAN) / STD, (2, 0, 1))[None, ...]
+
+        t_inf = time.perf_counter()
+        with self._infer_lock:
+            outs = [
+                np.asarray(v).copy()
+                for v in self.req.infer({0: inp}, share_inputs=False, share_outputs=False).values()
+            ]
+        infer_ms = (time.perf_counter() - t_inf) * 1000.0
+
+        seg, gate, cls_emb, patch_tokens = parse_ov_outputs(outs)
+        probs_s = softmax(seg, axis=0).astype(np.float32)
+        probs = np.stack(
+            [cv2.resize(probs_s[c], (w, h), interpolation=cv2.INTER_LINEAR) for c in range(3)],
+            axis=0,
+        )
+        g_probs = softmax(gate, axis=-1)
+        g_idx = int(np.argmax(g_probs))
+        vp = BUCKETS[g_idx]
+        g_conf = float(g_probs[g_idx])
+        if is_cctv and vp == "elevated_oblique":
+            vp = "cctv_overlook"
+
+        cls_sim = self.calibrator.cls_similarity(cls_emb)
+
+        pred_raw = np.argmax(probs, axis=0)
+        fpn_roof_quick = (~ov_mask) & ((pred_raw == 1) | (pred_raw == 2)) & (probs[0] <= self.cfg.max_roof_bg_prob)
+        cam_poly = self.camera_rois.get(camera_id) if camera_id else None
+
+        roi_res = resolve_roi_and_callouts(
+            rgb=rgb,
+            fpn_roof_mask=fpn_roof_quick,
+            explicit_polygon=roi_polygon,
+            camera_roi_polygon=cam_poly,
+            use_auto_roi=use_auto_roi,
+            roof_type=roof_type,
+            input_size=self.cfg.input_size,
+            soft_eave_frac=self.cfg.soft_eave_frac,
+            top_bar_h=top_bar_h,
+            ov_mask=ov_mask,
+        )
+
+        t_geo = time.perf_counter()
+        feats = extract_roof_and_eave_features(
+            rgb=rgb,
+            probs=probs,
+            ov_mask=ov_mask,
+            roi_mask=roi_res["roi_mask"],
+            ink_rim_mask=roi_res["ink_rim_mask"],
+            vp=vp,
+            patch_tokens=patch_tokens,
+            has_callouts=bool(roi_res["inspector_callout_boxes_xyxy"]),
+            cfg=self.cfg,
+        )
+        ice_boxes, ice_region = detect_icicles(
+            rgb=rgb,
+            roof=feats["roof_mask"],
+            excluded=ov_mask | roi_res["ink_rim_mask"],
+            callouts=roi_res["inspector_callout_boxes_xyxy"],
+            viewpoint=vp,
+        )
+        geom_seam_ms = (time.perf_counter() - t_geo) * 1000.0
+
+        dec = decide_moscow_code_verdict(
+            vp=vp,
+            gate_conf=g_conf,
+            cls_sim=cls_sim,
+            cls_thresh=self.calibrator.cls_threshold,
+            override_roof_pct=self.calibrator.roof_area_gate_override_pct,
+            feats=feats,
+            beta_cal=self.calibrator,
+            stacked_judge=self.stacked_judge,
+            icicle_boxes=ice_boxes,
+            roof_type=roof_type,
+            cfg=self.cfg,
+        )
+
+        boxes: list[list[int]] = []
+        if dec["code"] == "violation_snow" and feats["viol_mask"].any():
+            x, y, bw, bh = cv2.boundingRect(feats["viol_mask"].astype(np.uint8))
+            boxes.append([int(x), int(y), int(x + bw), int(y + bh)])
+
+        total_ms = (time.perf_counter() - t0) * 1000.0
+
+        verdict = {
+            "task_id": task_id,
+            "camera_id": camera_id,
+            "model_version": self.cfg.model_version,
+            "model_sha256": self.model_sha256[:16],
+            "bundle_verified": self.bundle_verified,
+            "verdict_code": dec["code"],
+            "verdict_ru": dec["title"],
+            "reason_ru": dec["reason"],
+            "is_violation": dec["is_violation"],
+            "roof_cleared": dec["roof_cleared"],
+            "icicles_detected": bool(ice_boxes),
+            "icicle_detector": "callout_and_eave_fluted_taper_v2",
+            "icicle_search_region_found": ice_region,
+            "icicle_boxes_xyxy": ice_boxes,
+            "roof_candidates": feats["n_roof_components"],
+            "largest_snow_patch_frame_pct": round(feats["largest_blob_frame_frac"] * 100.0, 4),
+            "needs_review": dec["needs_review"],
+            "review_reasons": dec["review_reasons"],
+            "is_ood": dec["is_ood"],
+            "roof_type": roof_type,
+            "viewpoint": vp,
+            "viewpoint_ru": BUCKET_RU[vp],
+            "viewpoint_confidence": round(g_conf, 4),
+            "cls_similarity": round(cls_sim, 4) if cls_sim is not None else None,
+            "roi_source": roi_res["roi_source"],
+            "inspector_callout_boxes_xyxy": roi_res["inspector_callout_boxes_xyxy"],
+            "raw_snow_score": round(feats["raw_score"], 4),
+            "calibrated_snow_prob": dec["cal_prob"],
+            "decision_confidence": dec["conf"],
+            "roof_area_pct": feats["roof_area_pct"],
+            "roof_scale_px": feats["roof_scale_px"],
+            "snow_area_on_roof_pct": round(feats["snow_frac"] * 100.0, 2),
+            "bridged_panel_snow_pct": round(feats["bridged_panel_fill"] * 100.0, 2),
+            "largest_snow_patch_pct": round(feats["largest_blob_fill"] * 100.0, 2),
+            "shape_metrics": {
+                "mask_cleanliness_score": feats["mask_cleanliness_score"],
+                "matte_dome_in_snow": feats["matte_dome_in_snow"],
+                "dark_or_edge_break": feats["dark_or_edge_break"],
+                "snow_grad_med": feats["snow_grad_med"],
+                "eave_edge_contact": feats["eave_edge_contact"],
+                "edge_snow_fill": feats["edge_snow_fill"],
+                "eave_matte_fill": feats["eave_matte_fill"],
+                "small_frags": feats["small_frags"],
+                "p_hull": feats["p_hull"],
+                "solidity": feats["solidity"],
+                "ragged": feats["ragged"],
+                "lum_std": feats["lum_std"],
+                "clean_gap_in_hull": feats["clean_gap_in_hull"],
+                "granulometry_05": feats["granulometry_05"],
+                "core_thickness": feats["core_thickness"],
+            },
+            "seam_metrics": {
+                "observable": feats["seam_observable"],
+                "r_global": feats["seam_r_global"],
+                "algn_blk": feats["seam_algn_blk"],
+                "fft_dir": feats["seam_fft_dir"],
+                "radon_hp": feats["seam_radon_hp"],
+                "lsd_seam_count": feats["lsd_seam_count"],
+                "lsd_seam_norm_len": feats["lsd_seam_norm_len"],
+            },
+            "judge_diagnostics": dec["diag"],
+            "bg_purity": round(feats["bg_purity"], 4),
+            "violation_boxes_xyxy": boxes,
+            "image_size_wh": [w, h],
+            "timing_ms": {
+                "inference_ms": round(infer_ms, 1),
+                "geom_seam_ms": round(geom_seam_ms, 1),
+                "total_ms": round(total_ms, 1),
+            },
+        }
+
+        vis_bytes = render_evidence_jpeg(rgb, verdict, feats, roi_res["roi_poly"]) if return_visual else None
+
+        self.requests_served += 1
+        if self.cfg.malloc_trim_every > 0 and self.requests_served % self.cfg.malloc_trim_every == 0:
+            trim_rss()
+
+        return verdict, vis_bytes
