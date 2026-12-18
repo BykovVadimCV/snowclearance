@@ -430,3 +430,46 @@ def test_eave_icicle_seg_net_and_detector() -> None:
     assert pl.shape == (1,)
 
 
+def test_small_vertical_icicle_box_rejects_roof_boxes() -> None:
+    import cv2
+    from snowclearance.geometry.roi_router import resolve_roi_and_callouts
+    from snowclearance.inference.icicle_detector import (
+        filter_callouts_to_target_building,
+        is_small_vertical_icicle_box,
+    )
+
+    h, w = 400, 600
+    wide_roof_box = [120, 90, 420, 175]       # 300x85 (aspect 3.53) -> roof box, NOT icicle
+    large_square_box = [100, 80, 320, 300]    # 220x220 (20.2% area) -> too large, NOT icicle
+    small_vert_icicle = [260, 170, 295, 250]  # 35x80 (aspect 0.44, 1.2% area) -> valid icicle
+
+    assert not is_small_vertical_icicle_box(wide_roof_box, h, w)
+    assert not is_small_vertical_icicle_box(large_square_box, h, w)
+    assert is_small_vertical_icicle_box(small_vert_icicle, h, w)
+
+    kept = filter_callouts_to_target_building(
+        [wide_roof_box, large_square_box, small_vert_icicle],
+        target_building_box=[80, 70, 500, 360],
+        img_shape=(h, w),
+    )
+    assert kept == [small_vert_icicle]
+
+    # Wide horizontal red rectangle drawn over a roof must route as a customer target-roof ROI, not an icicle callout
+    rgb = np.full((h, w, 3), 120, dtype=np.uint8)
+    fpn_roof = np.zeros((h, w), dtype=bool)
+    fpn_roof[100:170, 130:410] = True
+    cv2.rectangle(rgb, (120, 90), (420, 175), (235, 30, 30), thickness=4)
+    res = resolve_roi_and_callouts(
+        rgb=rgb,
+        fpn_roof_mask=fpn_roof,
+        explicit_polygon=None,
+        camera_roi_polygon=None,
+        use_auto_roi=True,
+        roof_type="hard",
+        input_size=392,
+        soft_eave_frac=0.05,
+        top_bar_h=0,
+        ov_mask=None,
+    )
+    assert res["roi_mask"] is not None
+    assert res["inspector_callout_boxes_xyxy"] == []

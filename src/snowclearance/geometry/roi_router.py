@@ -251,29 +251,26 @@ def resolve_roi_and_callouts(
                 "roof_capture_frac": roof_capture_frac,
             })
 
-    # Tier 3: Inspector Callouts are strictly axis-aligned UI rectangles; non-rectangular polygons are customer ROIs
-    n_small_axis_boxes = sum(
-        1 for c in candidates if c["rect_ratio"] >= 0.85 and c["axis_dev"] <= 4.5 and c["area_frac"] < 0.15
-    )
+    # Tier 3: Inspector Callouts are strictly small, vertical/near-vertical axis-aligned UI rectangles
+    # (drainpipes, hanging icicles). Wide horizontal or roof-filled rectangles are customer target-roof ROIs.
     callout_boxes: list[list[int]] = []
     roof_roi_cands: list[tuple[float, dict]] = []
 
     for c in candidates:
         is_axis_box = (c["rect_ratio"] >= 0.85) and (c["axis_dev"] <= 4.5)
-        is_sliver = (c["aspect"] < 0.55) or (c["aspect"] > 4.6 and c["area_frac"] < 0.28)
+        bw = int(c["bbox"][2] - c["bbox"][0])
+        bh = int(c["bbox"][3] - c["bbox"][1])
+        is_vertical_sliver = (c["aspect"] <= 1.05) and (c["area_frac"] <= 0.075) and (bw <= int(0.24 * w)) and (bh <= int(0.50 * h))
+        is_compact_callout = (c["aspect"] <= 1.25) and (c["area_frac"] <= 0.025) and (bw <= int(0.18 * w))
         captures_roof = (
             (c["roof_overlap"] >= 0.16 and c["roof_frame_frac"] >= 0.008)
             or (c["roof_frame_frac"] >= 0.022)
             or (c["roof_capture_frac"] >= 0.25 and c["roof_frame_frac"] >= 0.006)
         )
+        looks_like_roof_box = captures_roof and (c["roof_overlap"] >= 0.42) and (c["aspect"] > 0.85)
 
-        # Inspector callout rules (axis-aligned rectangles around drainpipes, icicles, cornice overhangs)
-        is_callout = is_axis_box and (
-            c["area_frac"] < 0.09
-            or is_sliver
-            or (n_small_axis_boxes >= 2 and c["area_frac"] < 0.16)
-            or (c["roof_overlap"] < 0.22 and c["area_frac"] < 0.22)
-        )
+        # Inspector callout rules: strictly small + vertical, never wide horizontal roof boxes
+        is_callout = is_axis_box and (is_vertical_sliver or is_compact_callout) and (not looks_like_roof_box)
 
         if is_callout:
             callout_boxes.append(c["bbox"])
@@ -281,7 +278,7 @@ def resolve_roi_and_callouts(
 
         # Customer target-roof outline:
         #   - Freehand/polygonal outlines (`not is_axis_box`) are accepted with `area_frac >= 0.013` & any credible roof
-        #   - Large axis-aligned target boxes (`180da0aa`) require `area_frac >= 0.10` and `captures_roof`
+        #   - Horizontal or larger axis-aligned target roof boxes (`180da0aa` etc.) are accepted when capturing roof
         valid_customer_roi = (
             c["area_frac"] >= 0.013
             and (0.25 <= c["aspect"] <= 7.5)

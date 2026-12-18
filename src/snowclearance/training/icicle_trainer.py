@@ -338,7 +338,7 @@ def mine_icicle_eave_dataset(
                 # Upper ~58% of target building box covers the roof polygon; extract_target_eave_strip_box crops lower eave
                 roof_y1 = max(by0 + 8, by0 + int(0.58 * max(1, by1 - by0)))
                 fake_roof[max(0, by0) : min(h, roof_y1), max(0, bx0) : min(w, bx1)] = True
-            filtered_calls = filter_callouts_to_target_building(callouts, tbox)
+            filtered_calls = filter_callouts_to_target_building(callouts, tbox, img_shape=(h, w))
             strip = extract_target_eave_strip_box(h, w, fake_roof, tbox, filtered_calls, vp)
             if strip is None:
                 continue
@@ -348,7 +348,7 @@ def mine_icicle_eave_dataset(
             ch, cw = crop_rgb.shape[:2]
 
             pos_boxes_rel: list[list[int]] = []
-            # 1) Confirmed target inspector callout icicles
+            # 1) Confirmed small+vertical target inspector callout icicles
             if filtered_calls:
                 gray_f = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
                 gx_f = np.abs(cv2.Scharr(gray_f, cv2.CV_32F, 1, 0) / 16.0)
@@ -357,10 +357,12 @@ def mine_icicle_eave_dataset(
                 for cb in _detect_callout_ice_columns(rgb, gray_f, gx_f, gy_f, ov_f, filtered_calls):
                     rx1, ry1 = max(0, cb[0] - sx0), max(0, cb[1] - sy0)
                     rx2, ry2 = min(cw, cb[2] - sx0), min(ch, cb[3] - sy0)
-                    if (rx2 - rx1) >= 4 and (ry2 - ry1) >= 8:
+                    bw_c, bh_c = rx2 - rx1, ry2 - ry1
+                    if bw_c >= 4 and bh_c >= 8 and (float(bw_c) / float(max(bh_c, 1)) <= 1.20):
                         pos_boxes_rel.append([rx1, ry1, rx2, ry2])
 
             # 2) Optional zero-shot Apache-2.0 Grounding DINO teacher on the target eave strip
+            # Strictly filter to small + vertical boxes so wide roof/cornice slabs are never labeled as icicles
             if gdino_model is not None and gdino_proc is not None:
                 crop_pil = Image.fromarray(crop_rgb)
                 inputs = gdino_proc(
@@ -377,10 +379,19 @@ def mine_icicle_eave_dataset(
                     text_threshold=0.22,
                     target_sizes=[(ch, cw)],
                 )[0]
+                crop_area = float(max(1, ch * cw))
                 for box in post["boxes"].cpu().tolist():
                     bx1, by1, bx2, by2 = map(int, box)
                     bw_i, bh_i = bx2 - bx1, by2 - by1
-                    if bh_i >= 10 and bw_i >= 3 and bw_i < int(0.45 * cw):
+                    aspect_i = float(bw_i) / float(max(bh_i, 1))
+                    area_i = float(bw_i * bh_i) / crop_area
+                    if (
+                        bh_i >= 10
+                        and bw_i >= 3
+                        and bw_i <= int(0.18 * cw)
+                        and area_i <= 0.14
+                        and aspect_i <= 1.15
+                    ):
                         pos_boxes_rel.append([bx1, by1, bx2, by2])
 
             mask_u8 = _refine_boxes_to_eave_mask(crop_rgb, pos_boxes_rel)

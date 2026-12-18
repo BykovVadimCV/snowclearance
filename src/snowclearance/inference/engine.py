@@ -409,7 +409,9 @@ class RoofCheckEngine:
         )
         tbox = feats.get("target_building_box_xyxy")
         target_callouts = filter_callouts_to_target_building(
-            roi_res["inspector_callout_boxes_xyxy"], tbox
+            roi_res["inspector_callout_boxes_xyxy"],
+            tbox,
+            img_shape=(rgb.shape[0], rgb.shape[1]),
         )
         if self.icicle_detector_net is not None:
             ice_boxes, ice_region = self.icicle_detector_net.predict(

@@ -23,16 +23,48 @@ _MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 _STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
 
+def is_small_vertical_icicle_box(
+    box: list[int] | tuple[int, int, int, int],
+    img_h: int,
+    img_w: int,
+    max_area_frac: float = 0.075,
+    max_aspect: float = 1.05,
+    compact_area_frac: float = 0.025,
+    compact_max_aspect: float = 1.25,
+) -> bool:
+    """Return True iff `box` is a small, vertical/near-vertical icicle/drainpipe box (never a wide roof box)."""
+    x1, y1, x2, y2 = int(box[0]), int(box[1]), int(box[2]), int(box[3])
+    bw = max(0, x2 - x1)
+    bh = max(0, y2 - y1)
+    if bw < 6 or bh < 10 or img_h <= 0 or img_w <= 0:
+        return False
+    area_frac = float(bw * bh) / float(img_h * img_w)
+    aspect = float(bw) / float(max(bh, 1))
+    if area_frac > max_area_frac:
+        return False
+    if bw > int(0.24 * img_w) or bh > int(0.50 * img_h):
+        return False
+    if aspect <= max_aspect:
+        return True
+    return area_frac <= compact_area_frac and aspect <= compact_max_aspect
+
+
 def filter_callouts_to_target_building(
     callouts: list[list[int]],
     target_building_box: list[int] | None,
+    img_shape: tuple[int, int] | None = None,
 ) -> list[list[int]]:
-    """Retain only inspector callout boxes belonging to the single target building envelope."""
-    if not callouts or target_building_box is None:
-        return list(callouts)
-    bx0, by0, bx1, by1 = target_building_box
+    """Retain only small, vertical inspector callout boxes belonging to the single target building envelope."""
+    if not callouts:
+        return []
     kept: list[list[int]] = []
     for box in callouts:
+        if img_shape is not None and not is_small_vertical_icicle_box(box, img_shape[0], img_shape[1]):
+            continue
+        if target_building_box is None:
+            kept.append(box)
+            continue
+        bx0, by0, bx1, by1 = target_building_box
         x1, y1, x2, y2 = int(box[0]), int(box[1]), int(box[2]), int(box[3])
         cx = 0.5 * float(x1 + x2)
         cy = 0.5 * float(y1 + y2)
