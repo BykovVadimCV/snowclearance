@@ -11,8 +11,6 @@ import threading
 import time
 from pathlib import Path
 
-os.environ["CUDA_VISIBLE_DEVICES"] = ""
-
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
