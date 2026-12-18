@@ -73,15 +73,53 @@ def softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
     return e / np.sum(e, axis=axis, keepdims=True)
 
 
+def _sigmoid_np(x: np.ndarray) -> np.ndarray:
+    xc = np.clip(x, -40.0, 40.0)
+    return 1.0 / (1.0 + np.exp(-xc))
+
+
 def parse_ov_outputs(
     outs: list[np.ndarray],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
-    """Disambiguate 2-, 3-, and 4-output OpenVINO IRs strictly by explicit tensor shapes."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, float | None]:
+    """Disambiguate 2-, 3-, 4-output Phase 1 IRs and 6-output Phase 2 4-class CORN IRs by tensor shapes."""
     seg = next(a for a in outs if a.ndim == 4 and a.shape[1] <= 8)[0]
     gate = next(a for a in outs if a.ndim == 2 and a.shape[-1] == NUM_GATE_CLASSES)[0]
     cls_emb = next((a[0] for a in outs if a.ndim == 2 and a.shape[-1] > NUM_GATE_CLASSES), None)
     patch_tokens = next((a[0] for a in outs if a.ndim == 4 and a.shape[1] > 16), None)
-    return seg, gate, cls_emb, patch_tokens
+    eave_logits = next((a[0] for a in outs if a.ndim == 3), None)
+    rt_arr = next((a for a in outs if a.ndim == 1 and a.size == 1), None)
+    roof_type_logit = float(rt_arr.ravel()[0]) if rt_arr is not None else None
+    return seg, gate, cls_emb, patch_tokens, eave_logits, roof_type_logit
+
+
+def _seg_to_probs_and_frost(
+    seg: np.ndarray,
+    w: int,
+    h: int,
+) -> tuple[np.ndarray, np.ndarray | None, bool]:
+    """Convert 3-class logits OR 4-class CORN probs `(C, Hs, Ws)` -> `(probs_3hw, frost_prob_hw, is_4class)`."""
+    if seg.shape[0] == 4:
+        # ExportableDPTCORNWrapper emits normalized 4-class probabilities `[p_bg, p_bare, p_frost, p_heavy]`
+        s_min, s_max = float(seg.min()), float(seg.max())
+        s_sum = float(seg.sum(axis=0).mean())
+        if s_min >= -1e-3 and s_max <= 1.0 + 1e-3 and abs(s_sum - 1.0) < 0.05:
+            probs_4s = np.clip(seg, 0.0, 1.0).astype(np.float32)
+        else:
+            probs_4s = softmax(seg, axis=0).astype(np.float32)
+        p_bg = cv2.resize(probs_4s[0], (w, h), interpolation=cv2.INTER_LINEAR)
+        p_bare = cv2.resize(probs_4s[1], (w, h), interpolation=cv2.INTER_LINEAR)
+        p_frost = cv2.resize(probs_4s[2], (w, h), interpolation=cv2.INTER_LINEAR)
+        p_heavy = cv2.resize(probs_4s[3], (w, h), interpolation=cv2.INTER_LINEAR)
+        # Collapse legal bare + legal <5cm frost into `p_clean_eff` so downstream roof/snow metrics grade heavy snow
+        probs_3 = np.stack([p_bg, np.clip(p_bare + p_frost, 0.0, 1.0), p_heavy], axis=0)
+        return probs_3, p_frost, True
+
+    probs_s = softmax(seg, axis=0).astype(np.float32)
+    probs_3 = np.stack(
+        [cv2.resize(probs_s[c], (w, h), interpolation=cv2.INTER_LINEAR) for c in range(3)],
+        axis=0,
+    )
+    return probs_3, None, False
 
 
 def load_rgb_bytes(raw_bytes: bytes, max_long_edge: int = 1280) -> Image.Image:
@@ -116,13 +154,49 @@ class RoofCheckEngine:
         self.model_bin_mb = 0.0
         self.ir_outputs = 0
         self.compiled = None
+        self.runtime_input_size = int(self.cfg.input_size)
+        self.backend = "openvino"
+        self._pt_model = None
+        self._pt_device = "cpu"
 
         if infer_request is not None:
             self.req = infer_request
             return
 
         if not self.cfg.model_xml.is_file():
-            raise FileNotFoundError(f"OpenVINO model not found: {self.cfg.model_xml}")
+            raise FileNotFoundError(f"Model file not found: {self.cfg.model_xml}")
+
+        # Direct PyTorch Phase 2 4-class CORN checkpoint support (`.pt` / `.pth`)
+        if self.cfg.model_xml.suffix.lower() in {".pt", ".pth"}:
+            import torch
+            from ..training.models_dpt_corn import DINOv2SmallDPTCORNWithHeads
+
+            self.backend = "pytorch_corn"
+            self.xml_sha256 = file_sha256(self.cfg.model_xml)
+            self.model_sha256 = self.xml_sha256
+            self.model_bin_mb = round(self.cfg.model_xml.stat().st_size / 1048576.0, 2)
+            st = torch.load(self.cfg.model_xml, map_location="cpu", weights_only=False)
+            saved_cfg = st.get("cfg") if isinstance(st, dict) else {}
+            self.runtime_input_size = int(saved_cfg.get("input_size", 392)) if isinstance(saved_cfg, dict) else 392
+            fpn_dim = int(saved_cfg.get("fpn_dim", 96)) if isinstance(saved_cfg, dict) else 96
+            rgb_skip_dim = int(saved_cfg.get("rgb_skip_dim", 32)) if isinstance(saved_cfg, dict) else 32
+            backbone_id = str(saved_cfg.get("backbone_id", "facebook/dinov2-small")) if isinstance(saved_cfg, dict) else "facebook/dinov2-small"
+
+            dev = "cuda" if torch.cuda.is_available() else "cpu"
+            self._pt_device = dev
+            model = DINOv2SmallDPTCORNWithHeads(
+                backbone_id=backbone_id,
+                fpn_dim=fpn_dim,
+                rgb_skip_dim=rgb_skip_dim,
+                unfreeze_last_n_blocks=0,
+            ).eval()
+            sd = st["model"] if isinstance(st, dict) and "model" in st else st
+            model.load_state_dict(sd, strict=True)
+            self._pt_model = model.to(dev)
+            self.ir_outputs = 6
+            self.pcore_mode = f"PYTORCH_{dev.upper()}"
+            self.req = None
+            return
 
         bin_path = self.cfg.model_xml.with_suffix(".bin")
         self.xml_sha256 = file_sha256(self.cfg.model_xml)
@@ -134,7 +208,13 @@ class RoofCheckEngine:
 
         core = ov.Core()
         ov_model = core.read_model(str(self.cfg.model_xml))
-        ov_model.reshape({ov_model.inputs[0]: [1, 3, self.cfg.input_size, self.cfg.input_size]})
+        # Auto-detect static input resolution (392 for Phase 2 CORN vs 518 for Phase 1)
+        pshape = ov_model.inputs[0].partial_shape
+        if pshape.rank.is_static and len(pshape) == 4 and pshape[2].is_static and pshape[3].is_static:
+            ir_h, ir_w = int(pshape[2].get_length()), int(pshape[3].get_length())
+            if ir_h == ir_w and ir_h in (392, 518):
+                self.runtime_input_size = ir_h
+        ov_model.reshape({ov_model.inputs[0]: [1, 3, self.runtime_input_size, self.runtime_input_size]})
         self.ir_outputs = len(ov_model.outputs)
 
         base_props: dict[str, object] = {
@@ -168,7 +248,7 @@ class RoofCheckEngine:
 
         self.compiled = compiled
         self.req = compiled.create_infer_request()
-        dummy = np.zeros((1, 3, self.cfg.input_size, self.cfg.input_size), dtype=np.float32)
+        dummy = np.zeros((1, 3, self.runtime_input_size, self.runtime_input_size), dtype=np.float32)
         with self._infer_lock:
             for _ in range(2):
                 self.req.infer({0: dummy}, share_inputs=False, share_outputs=False)
@@ -199,6 +279,35 @@ class RoofCheckEngine:
                     pass
             trim_rss()
 
+    def _run_model(
+        self, inp: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, float | None]:
+        if self.backend == "pytorch_corn" and self._pt_model is not None:
+            import torch
+            from ..training.losses import corn_logits_to_probs
+
+            x = torch.from_numpy(inp).to(self._pt_device)
+            with self._infer_lock, torch.inference_mode():
+                if self._pt_device == "cuda":
+                    with torch.amp.autocast("cuda", dtype=torch.float16):
+                        out = self._pt_model(x)
+                else:
+                    out = self._pt_model(x)
+                seg_4c = corn_logits_to_probs(out["corn_logits"].float())[0].cpu().numpy()
+                gate = out["gate_logits"].float()[0].cpu().numpy()
+                cls_emb = out["cls_emb"].float()[0].cpu().numpy()
+                patch_tokens = out["patch_tokens"].float()[0].cpu().numpy()
+                eave_logits = out["eave_logits"].float()[0].cpu().numpy()
+                rt_logit = float(out["roof_type_logit"].float()[0].cpu().item())
+            return seg_4c, gate, cls_emb, patch_tokens, eave_logits, rt_logit
+
+        with self._infer_lock:
+            outs = [
+                np.asarray(v).copy()
+                for v in self.req.infer({0: inp}, share_inputs=False, share_outputs=False).values()
+            ]
+        return parse_ov_outputs(outs)
+
     def inspect(
         self,
         raw_bytes: bytes,
@@ -222,7 +331,7 @@ class RoofCheckEngine:
         ov_mask, is_cctv, top_bar_h = detect_overlay_mask(rgb)
         arr = (
             np.asarray(
-                im.resize((self.cfg.input_size, self.cfg.input_size), Image.Resampling.BILINEAR),
+                im.resize((self.runtime_input_size, self.runtime_input_size), Image.Resampling.BILINEAR),
                 dtype=np.float32,
             )
             / 255.0
@@ -230,19 +339,19 @@ class RoofCheckEngine:
         inp = np.transpose((arr - MEAN) / STD, (2, 0, 1))[None, ...]
 
         t_inf = time.perf_counter()
-        with self._infer_lock:
-            outs = [
-                np.asarray(v).copy()
-                for v in self.req.infer({0: inp}, share_inputs=False, share_outputs=False).values()
-            ]
+        seg, gate, cls_emb, patch_tokens, eave_logits, roof_type_logit = self._run_model(inp)
         infer_ms = (time.perf_counter() - t_inf) * 1000.0
 
-        seg, gate, cls_emb, patch_tokens = parse_ov_outputs(outs)
-        probs_s = softmax(seg, axis=0).astype(np.float32)
-        probs = np.stack(
-            [cv2.resize(probs_s[c], (w, h), interpolation=cv2.INTER_LINEAR) for c in range(3)],
-            axis=0,
+        probs, frost_prob, is_4class_corn = _seg_to_probs_and_frost(seg, w, h)
+        eave_prob = (
+            cv2.resize(_sigmoid_np(eave_logits.astype(np.float32)), (w, h), interpolation=cv2.INTER_LINEAR)
+            if eave_logits is not None
+            else None
         )
+        pred_roof_type = (
+            ("soft" if roof_type_logit >= 0.0 else "hard") if roof_type_logit is not None else None
+        )
+
         g_probs = softmax(gate, axis=-1)
         g_idx = int(np.argmax(g_probs))
         vp = BUCKETS[g_idx]
@@ -250,7 +359,12 @@ class RoofCheckEngine:
         if is_cctv and vp == "elevated_oblique":
             vp = "cctv_overlook"
 
-        cls_sim = self.calibrator.cls_similarity(cls_emb)
+        # Legacy Phase 1 `calibration.json` CLS-OOD prototypes were computed on v6 518x518 weights;
+        # skip them on v8 4-class CORN models unless calibration.json explicitly matches Phase 2.
+        cal_is_phase2 = bool(getattr(self.calibrator, "is_phase2_corn", False))
+        use_cls_guard = (not is_4class_corn) or cal_is_phase2
+        cls_sim = self.calibrator.cls_similarity(cls_emb) if use_cls_guard else None
+        active_cls_thresh = self.calibrator.cls_threshold if use_cls_guard else None
 
         pred_raw = np.argmax(probs, axis=0)
         fpn_roof_quick = (~ov_mask) & ((pred_raw == 1) | (pred_raw == 2)) & (probs[0] <= self.cfg.max_roof_bg_prob)
@@ -263,7 +377,7 @@ class RoofCheckEngine:
             camera_roi_polygon=cam_poly,
             use_auto_roi=use_auto_roi,
             roof_type=roof_type,
-            input_size=self.cfg.input_size,
+            input_size=self.runtime_input_size,
             soft_eave_frac=self.cfg.soft_eave_frac,
             top_bar_h=top_bar_h,
             ov_mask=ov_mask,
@@ -280,6 +394,8 @@ class RoofCheckEngine:
             patch_tokens=patch_tokens,
             has_callouts=bool(roi_res["inspector_callout_boxes_xyxy"]),
             cfg=self.cfg,
+            frost_prob=frost_prob,
+            eave_prob=eave_prob,
         )
         ice_boxes, ice_region = detect_icicles(
             rgb=rgb,
@@ -290,15 +406,18 @@ class RoofCheckEngine:
         )
         geom_seam_ms = (time.perf_counter() - t_geo) * 1000.0
 
+        # Legacy Phase 1 768-D stacked judge was trained on v6 518x518 tokens; skip it on v8 4-class CORN models
+        active_judge = None if is_4class_corn else self.stacked_judge
+
         dec = decide_moscow_code_verdict(
             vp=vp,
             gate_conf=g_conf,
             cls_sim=cls_sim,
-            cls_thresh=self.calibrator.cls_threshold,
+            cls_thresh=active_cls_thresh,
             override_roof_pct=self.calibrator.roof_area_gate_override_pct,
             feats=feats,
             beta_cal=self.calibrator,
-            stacked_judge=self.stacked_judge,
+            stacked_judge=active_judge,
             icicle_boxes=ice_boxes,
             roof_type=roof_type,
             cfg=self.cfg,
@@ -315,6 +434,9 @@ class RoofCheckEngine:
             "task_id": task_id,
             "camera_id": camera_id,
             "model_version": self.cfg.model_version,
+            "model_backend": self.backend,
+            "is_4class_corn": is_4class_corn,
+            "input_size": self.runtime_input_size,
             "model_sha256": self.model_sha256[:16],
             "bundle_verified": self.bundle_verified,
             "verdict_code": dec["code"],
@@ -332,6 +454,7 @@ class RoofCheckEngine:
             "review_reasons": dec["review_reasons"],
             "is_ood": dec["is_ood"],
             "roof_type": roof_type,
+            "predicted_roof_type": pred_roof_type,
             "viewpoint": vp,
             "viewpoint_ru": BUCKET_RU[vp],
             "viewpoint_confidence": round(g_conf, 4),
@@ -344,6 +467,8 @@ class RoofCheckEngine:
             "roof_area_pct": feats["roof_area_pct"],
             "roof_scale_px": feats["roof_scale_px"],
             "snow_area_on_roof_pct": round(feats["snow_frac"] * 100.0, 2),
+            "thin_frost_on_roof_pct": round(feats.get("thin_frost_frac", 0.0) * 100.0, 2),
+            "neural_eave_snow_pct": round(feats.get("neural_eave_snow_fill", 0.0) * 100.0, 2),
             "bridged_panel_snow_pct": round(feats["bridged_panel_fill"] * 100.0, 2),
             "largest_snow_patch_pct": round(feats["largest_blob_fill"] * 100.0, 2),
             "shape_metrics": {

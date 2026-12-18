@@ -415,6 +415,8 @@ def extract_roof_and_eave_features(
     patch_tokens: np.ndarray | None,
     has_callouts: bool,
     cfg: Config,
+    frost_prob: np.ndarray | None = None,
+    eave_prob: np.ndarray | None = None,
 ) -> dict:
     h, w = rgb.shape[:2]
     frame_px = float(h * w)
@@ -602,6 +604,24 @@ def extract_roof_and_eave_features(
         "mean_snow_prob": best["mean_snow_prob"],
     }
 
+    # Optional 4-class CORN outputs (`frost_prob` = legal <5cm frost, `eave_prob` = neural eave band)
+    if frost_prob is not None and kept_roof_mask.any():
+        thin_frost_mask = kept_roof_mask & (~snow_smooth) & (frost_prob >= 0.35) & (frost_prob >= p_snow)
+        thin_frost_frac = float(thin_frost_mask.sum()) / float(max(int(kept_roof_mask.sum()), 1))
+    else:
+        thin_frost_mask = None
+        thin_frost_frac = 0.0
+
+    if eave_prob is not None and kept_roof_mask.any():
+        neural_eave = kept_roof_mask & (eave_prob >= 0.35)
+        neural_eave_snow_fill = (
+            float((neural_eave & snow_smooth).sum()) / float(int(neural_eave.sum()))
+            if neural_eave.any()
+            else 0.0
+        )
+    else:
+        neural_eave_snow_fill = 0.0
+
     return {
         "has_roi": has_roi,
         "has_callouts": has_callouts,
@@ -612,6 +632,9 @@ def extract_roof_and_eave_features(
         "n_roof_components": candidate_count,
         "global_snow_frac": global_snow_frac,
         "snow_frac": best["per_roof_fill"],
+        "thin_frost_frac": thin_frost_frac,
+        "thin_frost_mask": thin_frost_mask,
+        "neural_eave_snow_fill": round(neural_eave_snow_fill, 4),
         "bridged_panel_fill": best["bridged_panel_fill"],
         "largest_blob_fill": best["largest_blob_fill"],
         "blob_dominance": best["blob_dominance"],

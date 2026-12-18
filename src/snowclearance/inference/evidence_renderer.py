@@ -49,6 +49,10 @@ def render_evidence_jpeg(
     lw = max(2, round(min(h, w) / 360))
     code = verdict["verdict_code"]
 
+    thin_frost = feats.get("thin_frost_mask")
+    if thin_frost is not None and thin_frost.any():
+        out[thin_frost] = np.rint(out[thin_frost] * 0.72 + np.array([80, 185, 245], np.float32) * 0.28).astype(np.uint8)
+
     if code == "violation_snow":
         viol = feats["viol_mask"]
         if viol.any():
@@ -84,8 +88,14 @@ def render_evidence_jpeg(
         font=ft,
     )
     sm = verdict["shape_metrics"]
+    frost_part = (
+        f"Иней: {verdict.get('thin_frost_on_roof_pct', 0.0):.1f}% • "
+        if verdict.get("is_4class_corn")
+        else ""
+    )
     meta = (
         f"Снег: {verdict['snow_area_on_roof_pct']:.1f}% • "
+        f"{frost_part}"
         f"Купол: {sm.get('matte_dome_in_snow', 0.0)*100:.0f}% • "
         f"Край: {sm['eave_edge_contact']:.2f} • "
         f"Сосульки: {'ДА' if verdict['icicles_detected'] else 'нет'} • "

@@ -564,7 +564,7 @@ def auto_annotate_baseline_dataset(
                         np.asarray(v).copy()
                         for v in ov_req.infer({0: inp[None, ...]}, share_inputs=False, share_outputs=False).values()
                     ]
-                    seg, gate, _, _ = parse_ov_outputs(outs)
+                    seg, gate, *_ = parse_ov_outputs(outs)
                     probs_list.append(softmax(seg, axis=0).astype(np.float32))
                     gprobs_list.append(softmax(gate, axis=-1).astype(np.float32))
                 probs_b = np.stack(probs_list, axis=0)
