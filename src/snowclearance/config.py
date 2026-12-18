@@ -38,14 +38,24 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _default_model_path() -> Path:
+    raw = os.getenv("ROOFCHECK_MODEL_XML")
+    if raw:
+        return Path(raw)
+    for rel in ("snowclearance_v8_corn_392.xml", "roof_dinov2_fpn_stage2_6_4out.xml"):
+        cp = Path("/models") / rel
+        if cp.is_file():
+            return cp
+        lp = _repo_root() / "models" / rel
+        if lp.is_file():
+            return lp
+    return _repo_root() / "models/snowclearance_v8_corn_392.xml"
+
+
 @dataclass(frozen=True)
 class Config:
-    # Model & Calibration Artifacts (supports 2-, 3-, or 4-output v6_stage2_6 OR 6-output v8 4-class CORN IRs)
-    model_xml: Path = _default_path(
-        "ROOFCHECK_MODEL_XML",
-        "/models/roof_dinov2_fpn_stage2_6_4out.xml",
-        "models/roof_dinov2_fpn_stage2_6_4out.xml",
-    )
+    # Model & Calibration Artifacts (supports 6-output v8 4-class CORN IRs OR legacy 2..4-output v6 IRs)
+    model_xml: Path = _default_model_path()
     icicle_model_xml: Path | None = _optional_default_path(
         "ROOFCHECK_ICICLE_MODEL_XML",
         "/models/icicle_eave_v1_int8.xml",
@@ -71,7 +81,7 @@ class Config:
         if os.getenv("ROOFCHECK_CAMERA_ROIS_JSON")
         else None
     )
-    model_version: str = os.getenv("ROOFCHECK_MODEL_VERSION", "snowclearance_v4_0_phase1")
+    model_version: str = os.getenv("ROOFCHECK_MODEL_VERSION", "snowclearance_v8_phase2_1")
     verify_bundle_hashes: bool = _env_bool("ROOFCHECK_VERIFY_HASHES", False)
 
     # Verdict Mode:

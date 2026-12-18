@@ -15,17 +15,20 @@ Production CPU-only (`0 MiB` GPU VRAM, OpenVINO INT8) rooftop snow-clearance and
 
 ## Quickstart
 
-Place `roof_dinov2_fpn_stage2_6_4out.xml` and `.bin` in `./models/` (kept out of Git per `.gitignore`):
+Place `snowclearance_v8_corn_392.xml` and `.bin` (or legacy `roof_dinov2_fpn_stage2_6_4out.xml` + `.bin`) in `./models/` (kept out of Git per `.gitignore`):
 
 ```bash
 pip install -r requirements.txt
 pip install --no-deps -e .
 pytest -v
 python inspect_photo.py path/to/photo.jpg --evidence out_evidence.jpg
+python batch_inspect.py path/to/folder --out-dir inspection_out
 ```
 
-Run the production container pinned to 4 physical P-cores:
+Run the production FastAPI service directly or pinned to 4 physical P-cores via Docker:
 
 ```bash
+uvicorn snowclearance.service.app:app --host 0.0.0.0 --port 8080 --workers 1
+# or:
 docker compose up --build
 ```

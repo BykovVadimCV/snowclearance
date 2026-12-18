@@ -90,11 +90,15 @@ def export_selective_int8_bundle(
     wrapper = ExportableDPTCORNWrapper(model.cpu().eval()).eval()
     dummy = torch.randn(1, 3, input_size, input_size, dtype=torch.float32)
 
-    ov_model = ov.convert_model(
-        wrapper,
-        example_input=dummy,
-        input=[ov.PartialShape([1, 3, input_size, input_size])],
-    )
+    if hasattr(torch.jit, "trace"):
+        ov_model = ov.convert_model(
+            wrapper,
+            example_input=dummy,
+            input=[ov.PartialShape([1, 3, input_size, input_size])],
+        )
+    else:
+        ep = torch.export.export(wrapper, (dummy,))
+        ov_model = ov.convert_model(ep, input=[ov.PartialShape([1, 3, input_size, input_size])])
     ov_model.inputs[0].set_names({"pixel_values"})
     for idx, name in enumerate(NAMED_OUTPUTS):
         if idx < len(ov_model.outputs):

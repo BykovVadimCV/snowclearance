@@ -218,11 +218,13 @@ class RoofCheckEngine:
         core = ov.Core()
         ov_model = core.read_model(str(self.cfg.model_xml))
         # Auto-detect static input resolution (392 for Phase 2 CORN vs 518 for Phase 1)
-        pshape = ov_model.inputs[0].partial_shape
-        if pshape.rank.is_static and len(pshape) == 4 and pshape[2].is_static and pshape[3].is_static:
-            ir_h, ir_w = int(pshape[2].get_length()), int(pshape[3].get_length())
-            if ir_h == ir_w and ir_h in (392, 518):
-                self.runtime_input_size = ir_h
+        for port in (ov_model.inputs[0], ov_model.outputs[0]):
+            pshape = port.partial_shape
+            if pshape.rank.is_static and len(pshape) == 4 and pshape[2].is_static and pshape[3].is_static:
+                ir_h, ir_w = int(pshape[2].get_length()), int(pshape[3].get_length())
+                if ir_h == ir_w and ir_h in (392, 518):
+                    self.runtime_input_size = ir_h
+                    break
         ov_model.reshape({ov_model.inputs[0]: [1, 3, self.runtime_input_size, self.runtime_input_size]})
         self.ir_outputs = len(ov_model.outputs)
 

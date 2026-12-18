@@ -7,10 +7,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MALLOC_ARENA_MAX=2 \
     MALLOC_MMAP_THRESHOLD_=65536 \
     LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 \
-    ROOFCHECK_MODEL_XML=/models/roof_dinov2_fpn_stage2_6_4out.xml \
+    ROOFCHECK_MODEL_XML=/models/snowclearance_v8_corn_392.xml \
     ROOFCHECK_CAL_JSON=/app/configs/calibration.json \
     ROOFCHECK_STACKED_JUDGE_JSON=/app/configs/phase1_stacked_judge.json \
-    ROOFCHECK_MODEL_VERSION=snowclearance_v4_0_phase1 \
+    ROOFCHECK_MODEL_VERSION=snowclearance_v8_phase2_1 \
+    ROOFCHECK_INPUT_SIZE=392 \
     ROOFCHECK_THREADS=4 \
     ROOFCHECK_PCORE_ONLY=true \
     ROOFCHECK_CPU_CACHE_CAPACITY=16
@@ -23,7 +24,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY requirements.txt pyproject.toml README.md ./
+COPY requirements.txt pyproject.toml README.md inspect_photo.py batch_inspect.py ./
 COPY src ./src
 COPY configs ./configs
 RUN pip install --no-cache-dir -r requirements.txt && pip install --no-cache-dir --no-deps -e .
