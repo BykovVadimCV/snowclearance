@@ -202,12 +202,39 @@ class ExportableDPTCORNWrapper(nn.Module):
         )
 
 
+_DINOV2_ATTN_4_TO_5 = (
+    (".attention.attention.query.", ".attention.q_proj."),
+    (".attention.attention.key.", ".attention.k_proj."),
+    (".attention.attention.value.", ".attention.v_proj."),
+    (".attention.output.dense.", ".attention.o_proj."),
+)
+
+
+def remap_dinov2_state_dict(src: dict[str, torch.Tensor], dst_keys: set[str] | dict) -> dict[str, torch.Tensor]:
+    """Translate DINOv2 attention keys transparently between transformers 4.x and 5.x naming."""
+    target = set(dst_keys)
+    out: dict[str, torch.Tensor] = {}
+    for k, v in src.items():
+        if k in target:
+            out[k] = v
+            continue
+        nk = k
+        for old_s, new_s in _DINOV2_ATTN_4_TO_5:
+            if old_s in nk:
+                nk = nk.replace(old_s, new_s)
+            elif new_s in nk:
+                nk = nk.replace(new_s, old_s)
+        out[nk if nk in target else k] = v
+    return out
+
+
 def load_v6_warm_start(model: DINOv2SmallDPTCORNWithHeads, ckpt_path: Path) -> dict[str, int]:
-    """Transfer compatible `backbone.*` and `gate_head.*` weights from a commercially clean `v6_stage2_6` checkpoint."""
+    """Transfer compatible weights from a `v6` or `v8` checkpoint across transformers 4.x/5.x."""
     state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     src = state["model"] if isinstance(state, dict) and "model" in state else state
     dst = model.state_dict()
-    matched = {k: v for k, v in src.items() if k in dst and dst[k].shape == v.shape}
+    remapped = remap_dinov2_state_dict(src, dst.keys())
+    matched = {k: v for k, v in remapped.items() if k in dst and dst[k].shape == v.shape}
     missing = [k for k in dst if k not in matched]
     model.load_state_dict(matched, strict=False)
     return {"loaded_tensors": len(matched), "fresh_tensors": len(missing)}

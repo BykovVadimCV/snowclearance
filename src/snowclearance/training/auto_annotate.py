@@ -479,9 +479,12 @@ def _build_v6_pytorch_teacher(ckpt_path: Path, device: str):
             seg_logits = F.interpolate(self.fuse(merged), size=(h, w), mode="bilinear", align_corners=False)
             return seg_logits, gate_logits
 
+    from .models_dpt_corn import remap_dinov2_state_dict
+
     model = _V6TeacherFPN3Class().to(device).eval()
     st = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     sd = st["model"] if isinstance(st, dict) and "model" in st else st
+    sd = remap_dinov2_state_dict(sd, model.state_dict().keys())
     model.load_state_dict(sd, strict=True)
     return model
 

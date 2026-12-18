@@ -176,7 +176,7 @@ class RoofCheckEngine:
         # Direct PyTorch Phase 2 4-class CORN checkpoint support (`.pt` / `.pth`)
         if self.cfg.model_xml.suffix.lower() in {".pt", ".pth"}:
             import torch
-            from ..training.models_dpt_corn import DINOv2SmallDPTCORNWithHeads
+            from ..training.models_dpt_corn import DINOv2SmallDPTCORNWithHeads, remap_dinov2_state_dict
 
             self.backend = "pytorch_corn"
             self.xml_sha256 = file_sha256(self.cfg.model_xml)
@@ -198,6 +198,7 @@ class RoofCheckEngine:
                 unfreeze_last_n_blocks=0,
             ).eval()
             sd = st["model"] if isinstance(st, dict) and "model" in st else st
+            sd = remap_dinov2_state_dict(sd, model.state_dict().keys())
             model.load_state_dict(sd, strict=True)
             self._pt_model = model.to(dev)
             self.ir_outputs = 6
