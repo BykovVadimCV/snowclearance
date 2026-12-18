@@ -318,7 +318,6 @@ def decide_moscow_code_verdict(
     bulk_snow_qualifies = (
         feats["largest_blob_fill"] >= cfg.min_per_roof_fill
         or feats.get("bridged_panel_fill", 0.0) >= cfg.min_bridged_roof_fill
-        or feats["largest_blob_frame_frac"] >= cfg.min_bank_frame_frac
         or eave_hazard
     )
     if not bulk_snow_qualifies:

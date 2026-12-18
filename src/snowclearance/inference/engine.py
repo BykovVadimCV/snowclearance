@@ -406,8 +406,10 @@ class RoofCheckEngine:
         )
         geom_seam_ms = (time.perf_counter() - t_geo) * 1000.0
 
-        # Legacy Phase 1 768-D stacked judge was trained on v6 518x518 tokens; skip it on v8 4-class CORN models
+        # Legacy Phase 1 stacked judge & Beta calibration were fit on v6 518x518;
+        # skip both on v8 4-class CORN models until Phase 2 calibration is fitted.
         active_judge = None if is_4class_corn else self.stacked_judge
+        active_beta_cal = self.calibrator if use_cls_guard else Calibrator(None, default_override_pct=self.cfg.roof_area_gate_override_pct)
 
         dec = decide_moscow_code_verdict(
             vp=vp,
@@ -416,7 +418,7 @@ class RoofCheckEngine:
             cls_thresh=active_cls_thresh,
             override_roof_pct=self.calibrator.roof_area_gate_override_pct,
             feats=feats,
-            beta_cal=self.calibrator,
+            beta_cal=active_beta_cal,
             stacked_judge=active_judge,
             icicle_boxes=ice_boxes,
             roof_type=roof_type,

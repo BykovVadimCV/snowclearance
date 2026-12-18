@@ -77,6 +77,7 @@ def _compute_cleanliness_and_eave_metrics(
     blobs.sort(key=lambda x: x[1], reverse=True)
 
     # Outer rim & lower eave band of the roof component (Moscow Code Rule 1: eave/edge snow accumulation)
+    # Use BORDER_REPLICATE so cropped photo edges are NOT falsely treated as physical roof eaves on close-ups!
     rim_r = max(4, min(28, int(round(0.09 * roof_scale))))
     rim_k = 2 * rim_r + 1
     roof_eroded = (
@@ -84,6 +85,7 @@ def _compute_cleanliness_and_eave_metrics(
             comp_mask.astype(np.uint8),
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (rim_k, rim_k)),
             iterations=1,
+            borderType=cv2.BORDER_REPLICATE,
         )
         > 0
     )
@@ -91,14 +93,18 @@ def _compute_cleanliness_and_eave_metrics(
     if not roof_rim.any():
         roof_rim = comp_mask
 
-    # Lower eave strip (bottom 22% of roof vertical span merged with outer perimeter rim)
+    # Lower eave strip (bottom 22% of roof vertical span), skipped if the roof is cropped at the bottom image border
     ys_r, _ = np.nonzero(comp_mask)
     if len(ys_r) > 0:
         y_min, y_max = int(ys_r.min()), int(ys_r.max())
-        lower_cut = y_min + int(0.78 * max(1, y_max - y_min))
-        lower_band = np.zeros_like(comp_mask, dtype=bool)
-        lower_band[lower_cut : y_max + 1, :] = True
-        eave_zone = roof_rim | (comp_mask & lower_band)
+        clipped_bottom = y_max >= (h - 3)
+        if clipped_bottom:
+            eave_zone = roof_rim
+        else:
+            lower_cut = y_min + int(0.78 * max(1, y_max - y_min))
+            lower_band = np.zeros_like(comp_mask, dtype=bool)
+            lower_band[lower_cut : y_max + 1, :] = True
+            eave_zone = roof_rim | (comp_mask & lower_band)
     else:
         eave_zone = roof_rim
 
