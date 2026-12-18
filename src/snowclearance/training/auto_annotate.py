@@ -69,6 +69,7 @@ def build_4class_moscow_pseudo_mask(
     rgb_np: np.ndarray,
     teacher_probs_3hw: np.ndarray,
     tier_4: int,
+    bucket: str = "elevated_oblique",
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """Generate 4-class Moscow-Code pseudo-mask `(0=bg, 1=bare, 2=thin_frost, 3=heavy_snow, 255=ignore)`.
 
@@ -76,6 +77,7 @@ def build_4class_moscow_pseudo_mask(
         rgb_np: RGB image `(H, W, 3)` uint8.
         teacher_probs_3hw: 3-class probabilities `(3, H, W)` from commercially clean `v6_stage2_6` teacher.
         tier_4: 0 (bare roof), 1 (legal <5cm frost / ribs visible), 2 (borderline), or 3 (heavy >=5cm snow).
+        bucket: Viewpoint bucket (`on_roof`, `elevated_oblique`, `cctv_overlook`, etc.).
     """
     h, w = rgb_np.shape[:2]
     ov_mask, _, _ = detect_overlay_mask(rgb_np)
@@ -111,10 +113,10 @@ def build_4class_moscow_pseudo_mask(
         mask[dark_metal] = 1
         mask[frost_px] = 2
     elif tier_4 == 3 and roof_mask.any():
-        # Verified >=5cm heavy snow violation:
-        # High-confidence matte snow domes -> class 3; exposed dark metal -> class 1; thin fringes stay 255
-        matte_dome = (rel_lum >= 0.74) & (gmag <= 8.5) & (hsv[..., 1] <= 48)
-        strong_heavy = roof_mask & (p_snow >= 0.62) & (cond_snow >= 0.58) & (matte_dome | (p_snow >= 0.82))
+        # Verified >=5cm heavy snow violation: strictly require matte low-gradient dome optics
+        # (removed `| (p_snow >= 0.82)` bypass so frosted seams & specular wet metal are NOT mislabeled class 3!)
+        matte_dome = (rel_lum >= 0.75) & (gmag <= 8.2) & (hsv[..., 1] <= 46)
+        strong_heavy = roof_mask & (p_snow >= 0.60) & (cond_snow >= 0.56) & matte_dome
         hazy_rescue = roof_mask & (p_bg <= 0.30) & matte_dome & (cond_snow >= 0.22)
         heavy_u8 = (
             cv2.morphologyEx(
@@ -124,9 +126,29 @@ def build_4class_moscow_pseudo_mask(
             )
             > 0
         )
-        dark_bare = roof_mask & (p_clean >= 0.78) & (rel_lum <= 0.60) & (~heavy_u8)
+        # Keep high-gradient ribbed snow fringes as legal class 2 rather than polluting class 3
+        ribbed_frost = roof_mask & (~heavy_u8) & (p_snow >= 0.45) & (gmag >= 12.0)
+        dark_bare = roof_mask & (p_clean >= 0.78) & (rel_lum <= 0.60) & (~heavy_u8) & (~ribbed_frost)
         mask[dark_bare] = 1
+        mask[ribbed_frost] = 2
         mask[heavy_u8] = 3
+
+        # On `on_roof` worker scenes, bridge across high-visibility PPE to rescue contiguous upper matte snowbanks
+        if bucket == "on_roof":
+            ppe = valid & (hsv[..., 0] <= 28) & (hsv[..., 1] >= 105) & (hsv[..., 2] >= 95)
+            upper_bank = valid & (~roof_mask) & (~ppe) & (rel_lum >= 0.78) & (gmag <= 5.5) & (hsv[..., 1] <= 38)
+            upper_bank[: int(0.22 * h), :] = False
+            bridge_anchor = cv2.dilate((roof_mask | ppe).astype(np.uint8), np.ones((73, 73), np.uint8)) > 0
+            n_b, lbls_b, stats_b, _ = cv2.connectedComponentsWithStats(upper_bank.astype(np.uint8))
+            for bid in range(1, n_b):
+                b_area = int(stats_b[bid, cv2.CC_STAT_AREA])
+                if b_area < int(0.015 * h * w) or b_area > int(0.45 * h * w):
+                    continue
+                comp_b = lbls_b == bid
+                if int((comp_b & bridge_anchor).sum()) >= 36:
+                    mask[comp_b] = 3
+            if int(ppe.sum()) >= 24:
+                mask[ppe] = 0
 
     mask[ov_mask] = IGNORE_INDEX
     stats = {
@@ -388,10 +410,14 @@ def infer_tier4_from_teacher(rgb_np: np.ndarray, teacher_probs_3hw: np.ndarray) 
     matte_dome = snow_mask & (rel_lum >= 0.74) & (gmag <= 8.5) & (hsv[..., 1] <= 48)
     dome_in_snow = float(matte_dome.sum()) / float(max(int(snow_mask.sum()), 1))
     grad_med = float(np.median(gmag[snow_mask]))
+    dark_or_edge_break = float(((rel_lum[snow_mask] < 0.72) | (gmag[snow_mask] > 10.5)).mean())
 
-    if snow_frac >= 0.22 and dome_in_snow >= 0.32:
+    # Reject close-up ribbed frost / specular glare roofs from being auto-labeled as heavy snow
+    if dark_or_edge_break >= 0.58 and grad_med >= 12.0:
+        return 1
+    if snow_frac >= 0.22 and dome_in_snow >= 0.34 and dark_or_edge_break < 0.58:
         return 3  # Heavy >=5cm matte snowpack
-    if dome_in_snow < 0.20 and grad_med >= 12.0:
+    if dome_in_snow < 0.22 and grad_med >= 12.0:
         return 1  # Thin <5cm translucent frost / visible metal texture
     return 2      # Borderline -> keep ambiguous roof pixels as IGNORE_INDEX
 
@@ -581,7 +607,9 @@ def auto_annotate_baseline_dataset(
                 if tier_4 < 0:
                     tier_4 = infer_tier4_from_teacher(rgb, probs)
 
-                mask_4c, _, stats = build_4class_moscow_pseudo_mask(rgb, probs, tier_4=tier_4)
+                mask_4c, _, stats = build_4class_moscow_pseudo_mask(
+                    rgb, probs, tier_4=tier_4, bucket=vp_pred
+                )
                 mask_path = masks_dir / f"{row['id']}.png"
                 Image.fromarray(mask_4c, mode="L").save(mask_path)
 

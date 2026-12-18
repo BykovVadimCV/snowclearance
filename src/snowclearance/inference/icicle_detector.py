@@ -1,28 +1,61 @@
-"""Eave, facade, and inspector-callout icicle & ice-column screener (Moscow Code Rule 2).
+"""Eave, facade, and neural eave-crop icicle & ice-column detector (Moscow Code Rule 2).
 
-Fixes Defect C-04:
-  1) Excludes interior roof-mask holes (metal railing posts / chimneys surrounded by roof snow)
-     so snow slivers behind fence posts (`f63a27ac`) never trigger false icicle boxes.
-  2) Inside authoritative Tier-3 `inspector_callout_boxes_xyxy`, detects both bright hanging tapers AND
-     translucent grey fluted ice columns / cornice icicle curtains (`|gx| > 1.35 * |gy|`, `gray >= 95`,
-     cool/neutral ice chromaticity), catching 2-meter grey icicle waterfalls (`f63a27ac`, `1878ec57`).
-  3) On `bottom_up_deferred` street-level facade photos where `roof_mask` is empty (`9b657747`),
-     automatically searches the upper facade cornice/eave zone while rejecting warm brick/stucco and
-     uniform dry cylindrical metal downspouts.
+Fixes:
+  1) Strictly couples all icicle candidates & inspector callout boxes to the single selected
+     target building envelope (`filter_callouts_to_target_building`), preventing split-brain
+     verdicts where snow is graded on Building A and icicles on Building B.
+  2) Rejects stray non-roof pole/street edge tapers (`00004`) by requiring contiguous roof
+     pixels directly above uncalled icicle candidates (`roof_above`).
+  3) Catches horizontally merged cornice icicle fringes (`00012`, `00021`, `00035`, `00036`)
+     via 1D horizontal comb high-pass contrast inside callouts.
+  4) Provides `NeuralEaveIcicleDetector` for Apache-2.0 `280x560` eave-crop neural segmentation
+     when an OpenVINO or PyTorch icicle model is configured (`Config.icicle_model_xml`).
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import cv2
 import numpy as np
+from PIL import Image
+
+_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
 
-def _lower_eave_search_band(roof: np.ndarray, depth: int) -> np.ndarray:
+def filter_callouts_to_target_building(
+    callouts: list[list[int]],
+    target_building_box: list[int] | None,
+) -> list[list[int]]:
+    """Retain only inspector callout boxes belonging to the single target building envelope."""
+    if not callouts or target_building_box is None:
+        return list(callouts)
+    bx0, by0, bx1, by1 = target_building_box
+    kept: list[list[int]] = []
+    for box in callouts:
+        x1, y1, x2, y2 = int(box[0]), int(box[1]), int(box[2]), int(box[3])
+        cx = 0.5 * float(x1 + x2)
+        cy = 0.5 * float(y1 + y2)
+        center_in = (bx0 <= cx <= bx1) and (by0 <= cy <= by1)
+        ix1, iy1 = max(x1, bx0), max(y1, by0)
+        ix2, iy2 = min(x2, bx1), min(y2, by1)
+        inter = float(max(0, ix2 - ix1) * max(0, iy2 - iy1))
+        area = float(max(1, (x2 - x1) * (y2 - y1)))
+        if center_in or (inter / area >= 0.25):
+            kept.append(box)
+    return kept
+
+
+def _lower_eave_search_band(
+    roof: np.ndarray,
+    depth: int,
+    target_building_box: list[int] | None = None,
+) -> np.ndarray:
     """Build a search zone strictly BELOW the bottom outer envelope of `roof` (never inside roof holes)."""
     h, w = roof.shape
     if not roof.any():
         return np.zeros((h, w), dtype=bool)
 
-    # Fill internal holes inside roof so fence posts/vents don't look like outer eaves
     padded = cv2.copyMakeBorder(roof.astype(np.uint8), 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
     cnts, _ = cv2.findContours(padded, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     solid_roof = np.zeros((h, w), dtype=np.uint8)
@@ -32,8 +65,13 @@ def _lower_eave_search_band(roof: np.ndarray, depth: int) -> np.ndarray:
     solid_b = solid_roof > 0
 
     below = cv2.dilate(solid_roof, np.ones((depth, 5), np.uint8), anchor=(2, 0)) > 0
-    # Exclude pixels sandwiched horizontally or vertically inside `solid_b`
-    return below & (~solid_b)
+    band = below & (~solid_b)
+    if target_building_box is not None:
+        bx0, by0, bx1, by1 = target_building_box
+        tmask = np.zeros((h, w), dtype=bool)
+        tmask[max(0, by0) : min(h, by1), max(0, bx0) : min(w, bx1)] = True
+        band &= tmask
+    return band
 
 
 def _detect_callout_ice_columns(
@@ -44,11 +82,10 @@ def _detect_callout_ice_columns(
     excluded: np.ndarray,
     callouts: list[list[int]],
 ) -> list[list[int]]:
-    """Detect translucent fluted icicle curtains & ice columns inside explicit inspector callout boxes."""
+    """Detect translucent fluted icicle columns & horizontal cornice ice fringes inside callout boxes."""
     h, w = gray.shape
     found: list[list[int]] = []
     rf = rgb.astype(np.int16)
-    # Cool/neutral ice filter (rejects red/ochre brick, yellow stucco, warm wood)
     cool_neutral = (np.ptp(rf, axis=2) <= 44) & ((rf[..., 0] - rf[..., 2]) <= 16)
 
     for x1, y1, x2, y2 in callouts:
@@ -58,7 +95,6 @@ def _detect_callout_ice_columns(
         if bw < 10 or bh < 14:
             continue
 
-        # Shrink 3px inward to avoid the red callout stroke itself
         ix1, iy1 = min(x2c - 1, x1c + 3), min(y2c - 1, y1c + 3)
         ix2, iy2 = max(ix1 + 1, x2c - 3), max(iy1 + 1, y2c - 3)
         sub_g = gray[iy1:iy2, ix1:ix2]
@@ -68,23 +104,33 @@ def _detect_callout_ice_columns(
         if sub_g.size < 80 or float(sub_cn.mean()) < 0.15:
             continue
 
-        # Signal: translucent/white ice pixels with vertical fluting (`|gx| > 1.25 * |gy|`)
         p90_box = float(np.percentile(sub_g[sub_cn], 90))
         bright_thresh = max(112.0, min(150.0, 0.72 * p90_box))
         vert_ice = sub_cn & (sub_g >= 86) & (sub_gx >= 6.5) & (sub_gx > 1.25 * (sub_gy + 1.5))
         bright_cap = sub_cn & (sub_g >= bright_thresh)
 
+        # Horizontal 1D comb high-pass contrast to catch dense merged cornice icicle fringes
+        sub_f = sub_g.astype(np.float32)
+        comb_hp = np.abs(sub_f - cv2.GaussianBlur(sub_f, (9, 1), 2.2))
+        comb_ice = sub_cn & (sub_g >= 84) & (comb_hp >= 7.5) & (sub_gx > 1.15 * (sub_gy + 1.0))
+
         cn_px = max(int(sub_cn.sum()), 1)
         vert_frac_box = float(vert_ice.mean())
         vert_frac_cn = float(vert_ice.sum()) / float(cn_px)
+        comb_frac_cn = float(comb_ice.sum()) / float(cn_px)
         bright_frac_cn = float(bright_cap.sum()) / float(cn_px)
         gx_gy_ratio = float(sub_gx[sub_cn].mean()) / max(float(sub_gy[sub_cn].mean()), 1.0)
-        if (
+
+        col_hit = (
             (vert_frac_box >= 0.085 or (vert_frac_cn >= 0.14 and int(vert_ice.sum()) >= 16))
             and gx_gy_ratio >= 1.18
             and bright_frac_cn >= 0.08
-        ):
-            ys_i, xs_i = np.nonzero(vert_ice | bright_cap)
+        )
+        comb_hit = (comb_frac_cn >= 0.12 and int(comb_ice.sum()) >= 16 and bright_frac_cn >= 0.06)
+
+        if col_hit or comb_hit:
+            active_ice = vert_ice | bright_cap | (comb_ice if comb_hit else False)
+            ys_i, xs_i = np.nonzero(active_ice)
             if len(xs_i) >= 12:
                 bx1 = ix1 + int(np.percentile(xs_i, 5))
                 by1 = iy1 + int(np.percentile(ys_i, 3))
@@ -95,24 +141,67 @@ def _detect_callout_ice_columns(
     return found
 
 
+def extract_target_eave_strip_box(
+    h: int,
+    w: int,
+    roof: np.ndarray,
+    target_building_box: list[int] | None,
+    callouts: list[list[int]],
+    viewpoint: str,
+) -> tuple[int, int, int, int] | None:
+    """Compute a `[x0, y0, x1, y1]` eave+cornice crop strictly anchored on the single target building."""
+    filtered_calls = filter_callouts_to_target_building(callouts, target_building_box)
+    if roof.any():
+        ys, xs = np.nonzero(roof)
+        rx0, ry0, rx1, ry1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+        pad_x = max(24, int(0.08 * max(1, rx1 - rx0)))
+        sx0 = max(0, rx0 - pad_x)
+        sx1 = min(w, rx1 + pad_x)
+        sy0 = max(0, ry0 + int(0.45 * max(1, ry1 - ry0)) - 24)
+        sy1 = min(h, ry1 + max(48, int(0.30 * h)))
+        if target_building_box is not None:
+            bx0, by0, bx1, by1 = target_building_box
+            sx0 = max(sx0, max(0, bx0))
+            sx1 = min(sx1, min(w, bx1))
+            sy0 = max(sy0, max(0, by0))
+            sy1 = min(sy1, min(h, by1))
+        for cx1, cy1, cx2, cy2 in filtered_calls:
+            sx0 = min(sx0, max(0, int(cx1) - 16))
+            sy0 = min(sy0, max(0, int(cy1) - 16))
+            sx1 = max(sx1, min(w, int(cx2) + 16))
+            sy1 = max(sy1, min(h, int(cy2) + 16))
+    elif filtered_calls:
+        sx0 = max(0, min(int(c[0]) for c in filtered_calls) - 32)
+        sy0 = max(0, min(int(c[1]) for c in filtered_calls) - 32)
+        sx1 = min(w, max(int(c[2]) for c in filtered_calls) + 32)
+        sy1 = min(h, max(int(c[3]) for c in filtered_calls) + 32)
+    elif viewpoint == "bottom_up_deferred":
+        sx0, sy0, sx1, sy1 = int(0.08 * w), 0, int(0.92 * w), int(0.65 * h)
+    else:
+        return None
+
+    if (sx1 - sx0) < 32 or (sy1 - sy0) < 32:
+        return None
+    return sx0, sy0, sx1, sy1
+
+
 def detect_icicles(
     rgb: np.ndarray,
     roof: np.ndarray,
     excluded: np.ndarray,
     callouts: list[list[int]],
     viewpoint: str = "elevated_oblique",
+    target_building_box: list[int] | None = None,
 ) -> tuple[list[list[int]], bool]:
-    """Return `(icicle_boxes_xyxy, search_region_found)`."""
+    """Return `(icicle_boxes_xyxy, search_region_found)` coupled to `target_building_box`."""
     h, w = roof.shape
+    callouts = filter_callouts_to_target_building(callouts, target_building_box)
     depth = max(14, h // 5)
-    below_eave = _lower_eave_search_band(roof, depth=depth)
+    below_eave = _lower_eave_search_band(roof, depth=depth, target_building_box=target_building_box)
 
-    # On street-level bottom-up facade shots where no roof surface is visible from below,
-    # inspect the upper-facade cornice zone for bright tapering icicles.
     facade_cornice = np.zeros((h, w), dtype=bool)
     if viewpoint == "bottom_up_deferred" and not roof.any():
         gray_u8 = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-        # Upper 55% non-sky region (exclude bright uniform overcast sky)
         sky_like = (gray_u8 >= 195) & (cv2.morphologyEx(gray_u8, cv2.MORPH_GRADIENT, np.ones((5, 5), np.uint8)) <= 8)
         facade_cornice[: int(0.60 * h), :] = ~sky_like[: int(0.60 * h), :]
 
@@ -143,9 +232,12 @@ def detect_icicles(
             continue
 
         in_callout = any(a <= (x + bw // 2) < c and b <= (y + bh // 2) < d for a, b, c, d in callouts)
-        attached_eave = roof[max(0, y - max(6, h // 45)) : y + 2, x : x + bw].any()
-        if not attached_eave and not in_callout and viewpoint != "bottom_up_deferred":
-            continue
+        if not in_callout and viewpoint != "bottom_up_deferred":
+            roof_above = roof[max(0, y - max(10, h // 32)) : y + 2, max(0, x - 2) : min(w, x + bw + 2)]
+            # Reject stray non-roof vertical edges (`00004` tree/street clutter) lacking contiguous roof support above
+            min_roof_cols = min(max(6, int(0.35 * bw)), max(1, roof_above.shape[1]))
+            if not roof_above.any() or int(roof_above.any(axis=0).sum()) < min_roof_cols:
+                continue
 
         patch = labels[y : y + bh, x : x + bw] == i
         widths = patch.sum(axis=1).astype(np.float32)
@@ -153,11 +245,9 @@ def detect_icicles(
             continue
         parts = np.array_split(widths, 3)
         top_w, mid_w, tip_w = float(parts[0].mean()), float(parts[1].mean()), float(parts[2].mean())
-        # Reject uniform-width pipes/window mullions (`tip_w` must taper sharply below `top_w`)
         if top_w > mid_w > tip_w and tip_w <= 0.50 * top_w and float(widths.std()) >= 0.6:
             boxes.append([x, y, x + bw, y + bh])
 
-    # Add translucent fluted icicle curtains inside explicit inspector callout boxes (`f63a27ac`, `1878ec57`)
     if callouts:
         col_boxes = _detect_callout_ice_columns(rgb, gray, gx_abs, gy_abs, excluded, callouts)
         for cb in col_boxes:
@@ -168,3 +258,126 @@ def detect_icicles(
                 boxes.append(cb)
 
     return boxes, bool(search.any())
+
+
+class NeuralEaveIcicleDetector:
+    """Commercial-safe `280x560` neural eave-crop icicle segmenter (OpenVINO IR or PyTorch .pt)."""
+
+    def __init__(self, model_path: Path, threads: int = 4, input_wh: tuple[int, int] = (560, 280)):
+        self.model_path = Path(model_path)
+        self.input_w, self.input_h = int(input_wh[0]), int(input_wh[1])
+        self.backend = "openvino"
+        self._req = None
+        self._pt_model = None
+        self._pt_device = "cpu"
+
+        if self.model_path.suffix.lower() in {".pt", ".pth"}:
+            import torch
+            from ..training.icicle_trainer import EaveIcicleSegNet
+
+            self.backend = "pytorch"
+            self._pt_device = "cuda" if torch.cuda.is_available() else "cpu"
+            model = EaveIcicleSegNet(unfreeze_last_n_blocks=0).eval()
+            st = torch.load(self.model_path, map_location="cpu", weights_only=False)
+            sd = st["model"] if isinstance(st, dict) and "model" in st else st
+            model.load_state_dict(sd, strict=True)
+            self._pt_model = model.to(self._pt_device)
+        else:
+            import openvino as ov
+
+            core = ov.Core()
+            ov_model = core.read_model(str(self.model_path))
+            ov_model.reshape({ov_model.inputs[0]: [1, 3, self.input_h, self.input_w]})
+            compiled = core.compile_model(
+                ov_model,
+                "CPU",
+                {"INFERENCE_NUM_THREADS": threads, "PERFORMANCE_HINT": "LATENCY", "NUM_STREAMS": "1"},
+            )
+            self._req = compiled.create_infer_request()
+
+    def _infer_crop(self, crop_rgb: np.ndarray) -> tuple[np.ndarray, float]:
+        im = Image.fromarray(crop_rgb).resize((self.input_w, self.input_h), Image.Resampling.BILINEAR)
+        arr = (np.asarray(im, dtype=np.float32) / 255.0 - _MEAN) / _STD
+        inp = np.transpose(arr, (2, 0, 1))[None, ...]
+
+        if self.backend == "pytorch" and self._pt_model is not None:
+            import torch
+
+            with torch.inference_mode():
+                out = self._pt_model(torch.from_numpy(inp).to(self._pt_device))
+                prob_map = torch.sigmoid(out["seg_logits"][0, 0].float()).cpu().numpy()
+                pres = float(torch.sigmoid(out["presence_logit"][0].float()).cpu().item())
+            return prob_map, pres
+
+        outs = [
+            np.asarray(v).copy()
+            for v in self._req.infer({0: inp}, share_inputs=False, share_outputs=False).values()
+        ]
+        seg_arr = next(a for a in outs if a.ndim == 4)[0, 0].astype(np.float32)
+        if float(seg_arr.min()) < 0.0 or float(seg_arr.max()) > 1.0:
+            seg_arr = 1.0 / (1.0 + np.exp(-np.clip(seg_arr, -40.0, 40.0)))
+        pres_arr = next((a for a in outs if a.size == 1), None)
+        if pres_arr is not None:
+            pv = float(pres_arr.ravel()[0])
+            pres = float(1.0 / (1.0 + np.exp(-max(-40.0, min(40.0, pv))))) if (pv < 0.0 or pv > 1.0) else pv
+        else:
+            pres = float(prob_map.max()) if (prob_map := seg_arr).size else 0.0
+        return seg_arr, pres
+
+    def predict(
+        self,
+        rgb: np.ndarray,
+        roof: np.ndarray,
+        excluded: np.ndarray,
+        callouts: list[list[int]],
+        target_building_box: list[int] | None = None,
+        viewpoint: str = "elevated_oblique",
+        prob_thresh: float = 0.45,
+        presence_thresh: float = 0.40,
+    ) -> tuple[list[list[int]], bool]:
+        """Run neural eave-crop icicle segmentation coupled to the target building envelope."""
+        h, w = rgb.shape[:2]
+        filtered_calls = filter_callouts_to_target_building(callouts, target_building_box)
+        strip = extract_target_eave_strip_box(h, w, roof, target_building_box, filtered_calls, viewpoint)
+        if strip is None:
+            return [], False
+
+        sx0, sy0, sx1, sy1 = strip
+        crop_rgb = rgb[sy0:sy1, sx0:sx1]
+        crop_excl = excluded[sy0:sy1, sx0:sx1]
+        prob_s, pres_p = self._infer_crop(crop_rgb)
+        cw, ch = sx1 - sx0, sy1 - sy0
+        prob = cv2.resize(prob_s, (cw, ch), interpolation=cv2.INTER_LINEAR)
+
+        boxes: list[list[int]] = []
+        if pres_p >= presence_thresh:
+            bin_m = ((prob >= prob_thresh) & (~crop_excl)).astype(np.uint8)
+            n, _, stats, _ = cv2.connectedComponentsWithStats(bin_m)
+            min_bh = max(10, h // 55)
+            for cid in range(1, n):
+                x, y, bw, bh, area = map(int, stats[cid])
+                if bh < min_bh or bw < 4 or area < 24:
+                    continue
+                gx1, gy1 = max(0, sx0 + x), max(0, sy0 + y)
+                gx2, gy2 = min(w, sx0 + x + bw), min(h, sy0 + y + bh)
+                if target_building_box is not None:
+                    bx0, by0, bx1, by1 = target_building_box
+                    cx, cy = 0.5 * (gx1 + gx2), 0.5 * (gy1 + gy2)
+                    if not (bx0 <= cx <= bx1 and by0 <= cy <= by1):
+                        continue
+                boxes.append([gx1, gy1, gx2, gy2])
+
+        # Also check confirmed filtered callouts so thin fluted curtains aren't missed
+        if filtered_calls:
+            gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+            gx_abs = np.abs(cv2.Scharr(gray, cv2.CV_32F, 1, 0) / 16.0)
+            gy_abs = np.abs(cv2.Scharr(gray, cv2.CV_32F, 0, 1) / 16.0)
+            for cb in _detect_callout_ice_columns(rgb, gray, gx_abs, gy_abs, excluded, filtered_calls):
+                if not any(
+                    max(0, min(cb[2], b[2]) - max(cb[0], b[0])) * max(0, min(cb[3], b[3]) - max(cb[1], b[1])) > 0
+                    for b in boxes
+                ):
+                    boxes.append(cb)
+
+        return boxes, True
+

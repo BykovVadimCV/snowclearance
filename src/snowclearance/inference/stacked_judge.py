@@ -35,10 +35,12 @@ class Calibrator:
         self.cls_prototypes: np.ndarray | None = None
         self.cls_threshold: float | None = None
         self.roof_area_gate_override_pct: float = default_override_pct
+        self.is_phase2_corn: bool = False
 
         if not cal_path or not cal_path.is_file():
             return
         data = json.loads(cal_path.read_text(encoding="utf-8"))
+        self.is_phase2_corn = bool(data.get("is_phase2_corn", False))
         if data.get("type") == "beta_calibration_kull2017":
             self.kind = "beta"
             self.params = {

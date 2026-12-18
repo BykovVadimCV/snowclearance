@@ -274,3 +274,159 @@ def test_phase1_callout_icicles_and_on_roof_fallback() -> None:
     )
     assert feats["roof_area_pct"] > 50.0
 
+
+def test_single_target_roof_central_lower_priority_and_callout_coupling() -> None:
+    from snowclearance.config import Config
+    from snowclearance.geometry.eave_features import (
+        compute_target_roof_spatial_prior,
+        extract_roof_and_eave_features,
+    )
+    from snowclearance.inference.icicle_detector import (
+        detect_icicles,
+        filter_callouts_to_target_building,
+    )
+
+    h, w = 240, 320
+    # 1) Central roof vs shallow bottom-border ledge (00006/00030 pattern)
+    central = np.zeros((h, w), dtype=bool)
+    central[75:145, 70:230] = True  # cy ~ 0.46, cx ~ 0.47
+    ledge = np.zeros((h, w), dtype=bool)
+    ledge[190:240, 40:280] = True   # y0_norm = 0.79, y1 = 240 == h -> bottom ledge
+    p_cent, box_cent = compute_target_roof_spatial_prior(central, callout_boxes=None, has_central_competitor=False)
+    p_ledge, _ = compute_target_roof_spatial_prior(ledge, callout_boxes=None, has_central_competitor=True)
+    assert p_cent > p_ledge * 2.5
+
+    # 2) Close-up single bottom-half roof (NO central competitor) must NOT be penalized
+    p_single, _ = compute_target_roof_spatial_prior(ledge, callout_boxes=None, has_central_competitor=False)
+    assert p_single > p_ledge * 2.0
+
+    # 3) Full extract_roof_and_eave_features picks central-lower building over horizon & corner shed
+    probs = np.zeros((3, h, w), dtype=np.float32)
+    probs[0] = 0.96
+    # Horizon distant roof
+    probs[1, 10:42, 60:260] = 0.90
+    probs[0, 10:42, 60:260] = 0.05
+    # Central lower target roof (slightly smaller pixel count than corner + horizon combined)
+    probs[1, 70:145, 75:235] = 0.92
+    probs[0, 70:145, 75:235] = 0.04
+    # Extreme bottom-right corner shed
+    probs[1, 175:239, 195:319] = 0.92
+    probs[0, 175:239, 195:319] = 0.04
+
+    rgb = np.full((h, w, 3), 140, dtype=np.uint8)
+    feats = extract_roof_and_eave_features(
+        rgb=rgb,
+        probs=probs,
+        ov_mask=np.zeros((h, w), dtype=bool),
+        roi_mask=None,
+        ink_rim_mask=None,
+        vp="elevated_oblique",
+        patch_tokens=None,
+        has_callouts=False,
+        cfg=Config(),
+        callout_boxes=None,
+    )
+    tbox = feats["target_building_box_xyxy"]
+    assert tbox is not None
+    # Verify kept roof sits inside central region (not bottom-right corner or horizon)
+    ys_k, _ = np.nonzero(feats["roof_mask"])
+    assert 65 <= int(ys_k.mean()) <= 155
+
+    # 4) Callout coupling filters out neighbor-building callouts (`00025`/`00027`)
+    target_box = [70, 65, 240, 220]
+    calls = [[100, 140, 130, 190], [275, 40, 315, 110]]  # 1st on target building, 2nd on neighbor
+    kept = filter_callouts_to_target_building(calls, target_box)
+    assert kept == [[100, 140, 130, 190]]
+
+    # 5) Unattached bright vertical taper outside/without roof above (`00004` street pole) is rejected
+    rgb_pole = np.full((h, w, 3), 65, dtype=np.uint8)
+    for dy in range(42):
+        half_w = max(1, 5 - dy // 8)
+        rgb_pole[165 + dy, 45 - half_w : 45 + half_w + 1] = 240
+    roof_top = np.zeros((h, w), dtype=bool)
+    roof_top[70:130, 80:240] = True
+    ic_boxes, _ = detect_icicles(
+        rgb=rgb_pole,
+        roof=roof_top,
+        excluded=np.zeros((h, w), dtype=bool),
+        callouts=[],
+        viewpoint="elevated_oblique",
+        target_building_box=target_box,
+    )
+    assert ic_boxes == []
+
+
+def test_v81_decontaminated_pseudo_mask_and_wet_worker_synthesis() -> None:
+    from snowclearance.training.auto_annotate import infer_tier4_from_teacher
+    from snowclearance.training.synthesizer import synthesize_wet_glare_and_worker_occlusion
+
+    # 1) High-gradient standing-seam roof with overconfident v6 p_snow=0.92 MUST NOT become class 3 heavy_snow
+    rgb, bare_mask = _make_standing_seam_roof()
+    h, w = rgb.shape[:2]
+    # Add realistic bright high-gradient frost streaks along seams so grad_med >= 12 & dark_break >= 0.58
+    for y in range(45, 205):
+        for x in range(35, 220):
+            if (x % 6) < 3:
+                rgb[y, x] = (230, 232, 236)
+            else:
+                rgb[y, x] = (68, 70, 74)
+
+    probs = np.zeros((3, h, w), dtype=np.float32)
+    probs[0] = np.where(bare_mask == 0, 0.95, 0.03)
+    probs[1] = np.where(bare_mask == 1, 0.05, 0.02)
+    probs[2] = np.where(bare_mask == 1, 0.92, 0.03)
+
+    t4 = infer_tier4_from_teacher(rgb, probs)
+    assert t4 == 1
+    m4, _, _ = build_4class_moscow_pseudo_mask(rgb, probs, tier_4=3, bucket="elevated_oblique")
+    assert int((m4 == 3).sum()) < int(0.05 * (bare_mask == 1).sum())
+
+    # 2) Wet glare keeps bare_roof (1); worker occlusion creates heavy (3) + wet (1) + worker PPE (0)
+    rng0 = np.random.default_rng(1)
+    found_wet = found_worker = False
+    for seed in range(25):
+        out_rgb, out_m, wt4 = synthesize_wet_glare_and_worker_occlusion(
+            *_make_standing_seam_roof(), rng=np.random.default_rng(seed)
+        )
+        assert out_rgb.shape == (h, w, 3)
+        if wt4 == 0:
+            assert int((out_m == 3).sum()) == 0 and int((out_m == 1).sum()) > 500
+            found_wet = True
+        elif wt4 == 3:
+            assert int((out_m == 3).sum()) > 200 and int((out_m == 1).sum()) > 200 and int((out_m == 0).sum()) > 200
+            found_worker = True
+    assert found_wet and found_worker
+
+
+def test_eave_icicle_seg_net_and_detector() -> None:
+    from snowclearance.training.icicle_trainer import (
+        EaveIcicleSegNet,
+        ExportableEaveIcicleWrapper,
+        synthesize_icicle_curtain_on_eave,
+    )
+
+    # Ensure zero commercial license violations across all new code
+    repo_src = Path(__file__).resolve().parents[1] / "src"
+    assert scan_source_tree(repo_src) == []
+
+    rng = np.random.default_rng(7)
+    clean_eave = np.full((280, 560, 3), 120, dtype=np.uint8)
+    aug_eave, mask_u8 = synthesize_icicle_curtain_on_eave(clean_eave, rng)
+    assert aug_eave.shape == (280, 560, 3)
+    assert int(mask_u8.sum()) > 80
+
+    net = EaveIcicleSegNet(backbone=_DummyDINOv2Backbone(), fpn_dim=64, rgb_skip_dim=16, unfreeze_last_n_blocks=0)
+    x = torch.randn(2, 3, 280, 560)
+    out = net(x)
+    assert out["seg_logits"].shape == (2, 1, 280, 560)
+    assert out["presence_logit"].shape == (2,)
+    loss = out["seg_logits"].mean() + out["presence_logit"].mean()
+    loss.backward()
+
+    wrap = ExportableEaveIcicleWrapper(net.eval())
+    with torch.inference_mode():
+        sp, pl = wrap(x[:1])
+    assert sp.shape == (1, 1, 280, 560) and float(sp.min()) >= 0.0 and float(sp.max()) <= 1.0
+    assert pl.shape == (1,)
+
+

@@ -45,6 +45,7 @@ class Phase2TrainConfig:
     p_copy_paste_winter_bg: float = 0.35   # Pastes roof onto snowy street/tree background (class 0) -> kills 00007 bleed
     p_synth_thin_frost_c2: float = 0.35    # Synthesizes <3.5cm visible-seam frost (class 2) on bare roofs
     p_synth_heavy_snow_c3: float = 0.30    # Synthesizes >=5cm matte snow dome / eave drift (class 3) on bare roofs
+    p_synth_wet_glare_or_workers: float = 0.22  # Wet sky-glare metal (class 1) & worker-occluded snowbanks (class 3)
     p_winter_cctv_haze: float = 0.45       # Hostmatch-style low-contrast winter CCTV haze & blur
 
     # Optimization & loss weights

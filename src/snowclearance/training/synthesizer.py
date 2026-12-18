@@ -290,3 +290,117 @@ def remap_legacy_v2_mask_to_4class(
     new_mask[(old_mask == IGNORE_INDEX) & (filled_roof | border_band)] = IGNORE_INDEX
     new_mask[ov_mask] = IGNORE_INDEX
     return new_mask
+
+
+def synthesize_wet_glare_and_worker_occlusion(
+    rgb: np.ndarray,
+    mask_4c: np.ndarray,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Synthesize wet galvanized sky-glare bare metal OR worker-occluded snowbanks (`on_roof`).
+
+    Directly targets the `00037_webp` failure mode:
+      - 50% wet galvanized sky-glare: bright specular overcast reflection sheen + dark wet grooves on
+        shoveled steel while keeping pixel labels strictly `1 (bare_roof)` and `tier_4=0`.
+      - 50% worker-occluded snowbank + shoveled wet metal: opaque `3 (heavy_snow)` bank on upper half,
+        wet specular glare `1 (bare_roof)` on lower half, and 1-2 dark + orange PPE worker silhouettes
+        straddling the clearing edge labeled `0 (non_roof_background)` and `tier_4=3`.
+    """
+    bare = mask_4c == 1
+    if int(bare.sum()) < 300:
+        return rgb, mask_4c, -1
+
+    h, w = rgb.shape[:2]
+    f_rgb = rgb.astype(np.float32)
+
+    def _apply_wet_glare(base_rgb: np.ndarray, region: np.ndarray) -> np.ndarray:
+        sheen = _multiscale_noise(h, w, rng, scales=(16, 40, 88))
+        yy_g, xx_g = np.mgrid[0:h, 0:w].astype(np.float32)
+        ang = float(rng.uniform(-45.0, 45.0))
+        coord = xx_g * math.cos(math.radians(ang)) + yy_g * math.sin(math.radians(ang))
+        streak = 0.5 + 0.5 * np.sin(2.0 * math.pi * coord / float(rng.uniform(12.0, 32.0)) + float(rng.uniform(0, 6.28)))
+        spec = np.clip((sheen * 0.68 + streak * 0.32 - 0.36) / 0.45, 0.0, 1.0)
+        glare_luma = float(rng.uniform(188.0, 228.0))
+        glare_tone = np.array([glare_luma - 3.0, glare_luma, min(244.0, glare_luma + 5.0)], dtype=np.float32)
+        wet_darken = (0.72 + 0.22 * (1.0 - streak))[..., None]
+        darkened = base_rgb * wet_darken
+        a3 = (spec * float(rng.uniform(0.38, 0.68)) * region.astype(np.float32))[..., None]
+        res = np.where(region[..., None], darkened * (1.0 - a3) + glare_tone[None, None, :] * a3, base_rgb)
+        return res
+
+    if rng.random() < 0.50:
+        out_rgb = np.clip(_apply_wet_glare(f_rgb, bare), 0.0, 255.0).astype(np.uint8)
+        return out_rgb, mask_4c.copy(), 0
+
+    ys, xs = np.nonzero(bare)
+    ry0, ry1 = int(ys.min()), int(ys.max())
+    rx0, rx1 = int(xs.min()), int(xs.max())
+    roof_h = max(1, ry1 - ry0)
+    roof_w = max(1, rx1 - rx0)
+    if roof_h < 24 or roof_w < 24:
+        return rgb, mask_4c, -1
+
+    y_mid = float(ry0) + float(rng.uniform(0.38, 0.62)) * float(roof_h)
+    slope = float(rng.uniform(-0.18, 0.18))
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    split_y = y_mid + slope * (xx - 0.5 * float(rx0 + rx1))
+
+    upper_snow = bare & (yy < split_y - 3.0)
+    lower_wet = bare & (yy > split_y + 3.0)
+    if int(upper_snow.sum()) < 80 or int(lower_wet.sum()) < 80:
+        return rgb, mask_4c, -1
+
+    # Render matte snowbank on upper half and wet sky-glare on lower shoveled half
+    swell = _multiscale_noise(h, w, rng, scales=(36, 78))
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    host_wp = max(180.0, float(np.percentile(gray, 97)))
+    snow_tone = np.array([host_wp * 0.94, host_wp * 0.96, min(252.0, host_wp * 0.99)], dtype=np.float32)
+    snow_layer = snow_tone[None, None, :] * (0.90 + 0.08 * swell)[..., None]
+
+    dist_up = cv2.distanceTransform(upper_snow.astype(np.uint8), cv2.DIST_L2, 5)
+    soft_up = np.clip(dist_up / 3.5, 0.0, 1.0)[..., None] * float(rng.uniform(0.92, 0.98))
+    work_rgb = _apply_wet_glare(f_rgb, lower_wet)
+    work_rgb = np.where(upper_snow[..., None], work_rgb * (1.0 - soft_up) + snow_layer * soft_up, work_rgb)
+    out_rgb = np.clip(work_rgb, 0.0, 255.0).astype(np.uint8)
+
+    out_mask = mask_4c.copy()
+    out_mask[bare & (~upper_snow) & (~lower_wet)] = IGNORE_INDEX
+    out_mask[upper_snow & (soft_up[..., 0] >= 0.35)] = 3
+    out_mask[upper_snow & (soft_up[..., 0] < 0.35)] = IGNORE_INDEX
+    out_mask[lower_wet] = 1
+
+    # Draw 1-2 worker silhouettes with orange/yellow PPE & shovel occluding the clearing boundary
+    worker_u8 = np.zeros((h, w), dtype=np.uint8)
+    n_workers = int(rng.integers(1, 3))
+    fig_h = max(28, min(int(0.55 * roof_h), int(0.45 * h)))
+    fig_w = max(12, int(0.36 * fig_h))
+    for k in range(n_workers):
+        cx = int(rng.uniform(rx0 + 0.22 * roof_w, rx0 + 0.78 * roof_w))
+        cy = int(y_mid + slope * (cx - 0.5 * (rx0 + rx1)) - 0.10 * fig_h)
+        torso_top = max(0, cy - fig_h // 2)
+        torso_bot = min(h, cy + fig_h // 2)
+        # Dark coat/legs silhouette
+        cv2.rectangle(out_rgb, (max(0, cx - fig_w // 2), torso_top + fig_h // 6), (min(w, cx + fig_w // 2), torso_bot), (30, 34, 42), -1)
+        cv2.rectangle(worker_u8, (max(0, cx - fig_w // 2), torso_top + fig_h // 6), (min(w, cx + fig_w // 2), torso_bot), 1, -1)
+        # Head/hood
+        head_r = max(4, fig_w // 3)
+        cv2.circle(out_rgb, (cx, max(head_r, torso_top + head_r)), head_r, (230, 96, 20) if k == 0 else (28, 30, 36), -1)
+        cv2.circle(worker_u8, (cx, max(head_r, torso_top + head_r)), head_r, 1, -1)
+        # High-visibility orange or yellow PPE vest strips
+        vest_col = (238, 108, 22) if rng.random() < 0.70 else (240, 195, 32)
+        vy0 = torso_top + fig_h // 4
+        vy1 = min(h, vy0 + max(8, fig_h // 3))
+        cv2.rectangle(out_rgb, (max(0, cx - fig_w // 2), vy0), (min(w, cx + fig_w // 2), vy1), vest_col, -1)
+        cv2.rectangle(worker_u8, (max(0, cx - fig_w // 2), vy0), (min(w, cx + fig_w // 2), vy1), 1, -1)
+        # Shovel handle + orange blade
+        sx_end = min(w - 1, max(0, cx + (1 if k % 2 == 0 else -1) * max(10, fig_w)))
+        sy_end = min(h - 1, cy + fig_h // 3)
+        cv2.line(out_rgb, (cx, cy), (sx_end, sy_end), (210, 90, 35), max(2, fig_w // 7))
+        cv2.line(worker_u8, (cx, cy), (sx_end, sy_end), 1, max(2, fig_w // 7))
+        sh_r = max(5, fig_w // 3)
+        cv2.rectangle(out_rgb, (max(0, sx_end - sh_r), max(0, sy_end - sh_r // 2)), (min(w, sx_end + sh_r), min(h, sy_end + sh_r)), (232, 82, 22), -1)
+        cv2.rectangle(worker_u8, (max(0, sx_end - sh_r), max(0, sy_end - sh_r // 2)), (min(w, sx_end + sh_r), min(h, sy_end + sh_r)), 1, -1)
+
+    out_mask[worker_u8 > 0] = 0
+    return out_rgb, out_mask, 3
+

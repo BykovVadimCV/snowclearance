@@ -411,6 +411,58 @@ def _rescue_contiguous_on_roof_snowbank(
     return (roof_raw | rescued), (snow_raw | rescued)
 
 
+def compute_target_roof_spatial_prior(
+    comp_mask: np.ndarray,
+    callout_boxes: list[list[int]] | None,
+    has_central_competitor: bool,
+) -> tuple[float, list[int]]:
+    """Compute central-and-lower target roof spatial prior and building facade envelope `[bx0, by0, bx1, by1]`.
+
+    Softly favors central and lower-middle roofs while carefully downweighting shallow bottom-border camera ledges
+    and extreme lower-corner roofs ONLY when a substantial central competitor exists (`has_central_competitor=True`).
+    """
+    h, w = comp_mask.shape[:2]
+    ys, xs = np.nonzero(comp_mask)
+    if len(ys) == 0:
+        return 1.0, [0, 0, w, h]
+
+    x0, y0 = int(xs.min()), int(ys.min())
+    x1, y1 = int(xs.max()) + 1, int(ys.max()) + 1
+    cx_norm = float(xs.mean()) / float(max(w, 1))
+    cy_norm = float(ys.mean()) / float(max(h, 1))
+    x0_norm = float(x0) / float(max(w, 1))
+    x1_norm = float(x1) / float(max(w, 1))
+    y0_norm = float(y0) / float(max(h, 1))
+
+    pad_x = max(16, int(0.06 * max(1, x1 - x0)))
+    pad_y = max(12, int(0.04 * h))
+    facade_drop = max(36, int(0.42 * h))
+    building_box = [
+        max(0, x0 - pad_x),
+        max(0, y0 - pad_y),
+        min(w, x1 + pad_x),
+        min(h, y1 + facade_drop),
+    ]
+
+    w_x = max(0.55, min(1.05, 1.05 - 0.50 * (((cx_norm - 0.5) / 0.5) ** 2)))
+    w_y = 0.72 + 0.46 * math.exp(-(((cy_norm - 0.62) / 0.28) ** 2))
+
+    is_shallow_bottom_ledge = (y0_norm >= 0.74) and (y1 >= h - 4)
+    is_extreme_lower_corner = (y0_norm >= 0.66) and ((x0_norm >= 0.55) or (x1_norm <= 0.45))
+    ledge_mult = 0.28 if (has_central_competitor and (is_shallow_bottom_ledge or is_extreme_lower_corner)) else 1.0
+
+    w_callout = 1.0
+    if callout_boxes:
+        for ax1, ay1, ax2, ay2 in callout_boxes:
+            acx = 0.5 * float(ax1 + ax2)
+            acy = 0.5 * float(ay1 + ay2)
+            if building_box[0] <= acx <= building_box[2] and building_box[1] <= acy <= building_box[3]:
+                w_callout = 1.40
+                break
+
+    return float(w_x * w_y * ledge_mult * w_callout), building_box
+
+
 def extract_roof_and_eave_features(
     rgb: np.ndarray,
     probs: np.ndarray,
@@ -423,6 +475,7 @@ def extract_roof_and_eave_features(
     cfg: Config,
     frost_prob: np.ndarray | None = None,
     eave_prob: np.ndarray | None = None,
+    callout_boxes: list[list[int]] | None = None,
 ) -> dict:
     h, w = rgb.shape[:2]
     frame_px = float(h * w)
@@ -457,9 +510,9 @@ def extract_roof_and_eave_features(
             sky_h = int(0.22 * h)
             sky_like[:sky_h, :] = (rel_lum[:sky_h, :] >= 0.84) & (gmag[:sky_h, :] <= 4.5)
             roof_raw = valid & (~sky_like) & ((p_clean + p_snow) >= 0.22) & (p_bg <= 0.78)
-    elif has_roi and float(roof_raw.sum()) / valid_px < 0.05:
-        # Customer explicitly outlined a distant/hazy roof: relax FPN bg cutoff inside the outline
-        roof_raw = valid & ~((pred == 0) & (p_bg >= 0.82))
+    elif has_roi and float(roof_raw.sum()) / valid_px < 0.22:
+        # Customer explicitly outlined a distant/hazy roof: relax FPN cutoff inside the outline
+        roof_raw = valid & (((p_clean + p_snow) >= 0.18) | (p_bg <= 0.85))
 
     snow_raw = roof_raw & (pred == 2) & (p_snow >= cfg.pixel_snow_thresh) & (p_bg <= cfg.max_viol_bg_prob)
     if not has_roi:
@@ -476,7 +529,7 @@ def extract_roof_and_eave_features(
         > 0
     ) & roof_raw
 
-    # Multi-component roof evaluation (Fixes Defect C-01: never blindly pick lowest Y-centroid!)
+    # Multi-component roof evaluation with central-lower target roof spatial prior
     kept_roof_mask = roof_raw
     candidate_count = int(roof_raw.any())
     ambiguous_multi_roof = False
@@ -493,35 +546,80 @@ def extract_roof_and_eave_features(
         largest_id = 1 + int(np.argmax(areas[1:])) if n > 1 else 0
         min_comp_px = frame_px * max(cfg.min_roof_comp_frame_frac, cfg.min_roof_frac)
 
-        comp_records: list[dict] = []
+        raw_cands: list[dict] = []
         for cid in range(1, n):
             comp = (labels == cid) & roof_raw
             c_px = int(comp.sum())
-            if cid != largest_id and c_px < min_comp_px:
-                continue
             if c_px == 0:
                 continue
-            if cid != largest_id and float(p_bg[comp].mean()) > 0.16:
+            ys_c, xs_c = np.nonzero(comp)
+            cx_norm = float(xs_c.mean()) / float(max(w, 1))
+            cy_norm = float(ys_c.mean()) / float(max(h, 1))
+            y0_norm = float(ys_c.min()) / float(max(h, 1))
+            _, preview_box = compute_target_roof_spatial_prior(comp, callout_boxes, has_central_competitor=False)
+            hits_callout = bool(
+                callout_boxes
+                and any(
+                    preview_box[0] <= 0.5 * (ax1 + ax2) <= preview_box[2]
+                    and preview_box[1] <= 0.5 * (ay1 + ay2) <= preview_box[3]
+                    for ax1, ay1, ax2, ay2 in callout_boxes
+                )
+            )
+            is_central_callout = hits_callout and c_px >= 0.012 * frame_px
+
+            if cid != largest_id and not is_central_callout and c_px < min_comp_px:
+                continue
+            if cid != largest_id and not is_central_callout and float(p_bg[comp].mean()) > 0.16:
                 continue
             # Filter street/sidewalk/chimney-cap snow at bottom 18% of oblique views when a larger roof exists
             if (
                 vp != "on_roof"
                 and cid != largest_id
+                and not is_central_callout
                 and centers[cid, 1] > 0.80 * h
                 and c_px < 0.08 * frame_px
                 and float((pred[comp] == 1).mean()) < 0.08
             ):
                 continue
 
+            raw_cands.append({
+                "cid": cid,
+                "comp": comp,
+                "c_px": c_px,
+                "cx_norm": cx_norm,
+                "cy_norm": cy_norm,
+                "y0_norm": y0_norm,
+            })
+
+        central_ids = {
+            c["cid"]
+            for c in raw_cands
+            if (
+                c["c_px"] >= 0.032 * frame_px
+                and 0.24 <= c["cy_norm"] <= 0.76
+                and 0.20 <= c["cx_norm"] <= 0.80
+                and c["y0_norm"] < 0.72
+            )
+        }
+
+        comp_records: list[dict] = []
+        for c in raw_cands:
+            cid = c["cid"]
+            comp = c["comp"]
+            c_px = c["c_px"]
             rec = _analyze_roof_component(
                 comp, snow_smooth, rgb, gray, rel_lum, gmag, green_excess, sat, p_snow, cfg.seam_min_roof_scale_px
             )
             rec["cid"] = cid
-            rec["cy_norm"] = float(centers[cid, 1]) / float(h)
+            rec["cy_norm"] = c["cy_norm"]
             rec["comp_mask"] = comp
-            # Rank target roof by area * roof-certainty (never raw Y pixel coordinate!)
+            has_central_competitor = any(oid != cid for oid in central_ids)
+            spatial_mult, b_box = compute_target_roof_spatial_prior(
+                comp, callout_boxes=callout_boxes, has_central_competitor=has_central_competitor
+            )
             roof_conf = 1.0 - float(p_bg[comp].mean())
-            rec["target_rank"] = float(c_px) * roof_conf
+            rec["target_rank"] = float(c_px) * roof_conf * spatial_mult
+            rec["building_box"] = b_box
             comp_records.append(rec)
 
         candidate_count = len(comp_records)
@@ -539,7 +637,6 @@ def extract_roof_and_eave_features(
                 )
                 ambiguous_multi_roof = has_heavy_snow and has_clear_major
 
-            # Merge secondary slopes of the primary roof if comparable & non-conflicting; otherwise grade primary
             kept_roof_mask = primary["comp_mask"]
             best = primary
         else:
@@ -550,6 +647,13 @@ def extract_roof_and_eave_features(
         best = _analyze_roof_component(
             kept_roof_mask, snow_smooth, rgb, gray, rel_lum, gmag, green_excess, sat, p_snow, cfg.seam_min_roof_scale_px
         )
+
+    if kept_roof_mask.any():
+        _, target_building_box_xyxy = compute_target_roof_spatial_prior(
+            kept_roof_mask, callout_boxes=callout_boxes, has_central_competitor=False
+        )
+    else:
+        target_building_box_xyxy = None
 
     roof_frac = float(kept_roof_mask.sum()) / max(int((~excl).sum()), 1)
     bg_out = (~excl) & (~roof_raw)
@@ -674,6 +778,7 @@ def extract_roof_and_eave_features(
         "raw_score": raw_score,
         "bg_purity": bg_purity,
         "roof_mask": kept_roof_mask,
+        "target_building_box_xyxy": target_building_box_xyxy,
         "largest_blob_frame_frac": float(bank.sum()) / frame_px,
         "viol_mask": bank if bank.any() else comp_snow_m,
         "roi_token_vec": roi_token_vec,

@@ -20,6 +20,17 @@ def _default_path(env_name: str, container_path: str, local_rel: str) -> Path:
     return _repo_root() / local_rel
 
 
+def _optional_default_path(env_name: str, container_path: str, local_rel: str) -> Path | None:
+    raw = os.getenv(env_name)
+    if raw:
+        return Path(raw)
+    cp = Path(container_path)
+    if cp.is_file():
+        return cp
+    lp = _repo_root() / local_rel
+    return lp if lp.is_file() else None
+
+
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name)
     if raw is None:
@@ -29,11 +40,16 @@ def _env_bool(name: str, default: bool) -> bool:
 
 @dataclass(frozen=True)
 class Config:
-    # Model & Calibration Artifacts (supports 2-, 3-, or 4-output v6_stage2_6 OpenVINO IRs)
+    # Model & Calibration Artifacts (supports 2-, 3-, or 4-output v6_stage2_6 OR 6-output v8 4-class CORN IRs)
     model_xml: Path = _default_path(
         "ROOFCHECK_MODEL_XML",
         "/models/roof_dinov2_fpn_stage2_6_4out.xml",
         "models/roof_dinov2_fpn_stage2_6_4out.xml",
+    )
+    icicle_model_xml: Path | None = _optional_default_path(
+        "ROOFCHECK_ICICLE_MODEL_XML",
+        "/models/icicle_eave_v1_int8.xml",
+        "models/icicle_eave_v1_int8.xml",
     )
     cal_json: Path | None = _default_path(
         "ROOFCHECK_CAL_JSON",

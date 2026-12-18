@@ -22,6 +22,7 @@ from .synthesizer import (
     remap_legacy_v2_mask_to_4class,
     synthesize_heavy_snow_class3,
     synthesize_thin_frost_class2,
+    synthesize_wet_glare_and_worker_occlusion,
 )
 
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -227,6 +228,15 @@ class RoofPhase2Dataset(Dataset):
                 elif u < self.cfg.p_synth_thin_frost_c2 + self.cfg.p_synth_heavy_snow_c3:
                     rgb, mask = synthesize_heavy_snow_class3(rgb, mask, rng)
                     tier_4 = 3
+                elif u < (
+                    self.cfg.p_synth_thin_frost_c2
+                    + self.cfg.p_synth_heavy_snow_c3
+                    + self.cfg.p_synth_wet_glare_or_workers
+                ):
+                    rgb, mask, wt4 = synthesize_wet_glare_and_worker_occlusion(rgb, mask, rng)
+                    if wt4 in (0, 3):
+                        tier_4 = wt4
+                    roof_m = ((mask >= 1) & (mask <= 3)).astype(np.uint8)
 
             # Roof-on-Winter-Street Copy-Paste (teaches pixel-level rejection of snowy sidewalks/trees!)
             if self.winter_bg_paths and float(rng.random()) < self.cfg.p_copy_paste_winter_bg:

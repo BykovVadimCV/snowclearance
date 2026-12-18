@@ -22,7 +22,11 @@ from ..geometry.eave_features import extract_roof_and_eave_features
 from ..geometry.roi_router import resolve_roi_and_callouts
 from ..preprocessing.overlays import detect_overlay_mask
 from .evidence_renderer import render_evidence_jpeg
-from .icicle_detector import detect_icicles
+from .icicle_detector import (
+    NeuralEaveIcicleDetector,
+    detect_icicles,
+    filter_callouts_to_target_building,
+)
 from .stacked_judge import Calibrator, Phase1StackedJudge, decide_moscow_code_verdict
 
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -158,6 +162,11 @@ class RoofCheckEngine:
         self.backend = "openvino"
         self._pt_model = None
         self._pt_device = "cpu"
+        self.icicle_detector_net = (
+            NeuralEaveIcicleDetector(self.cfg.icicle_model_xml, threads=self.cfg.threads)
+            if self.cfg.icicle_model_xml and Path(self.cfg.icicle_model_xml).is_file()
+            else None
+        )
 
         if infer_request is not None:
             self.req = infer_request
@@ -396,14 +405,32 @@ class RoofCheckEngine:
             cfg=self.cfg,
             frost_prob=frost_prob,
             eave_prob=eave_prob,
+            callout_boxes=roi_res["inspector_callout_boxes_xyxy"],
         )
-        ice_boxes, ice_region = detect_icicles(
-            rgb=rgb,
-            roof=feats["roof_mask"],
-            excluded=ov_mask | roi_res["ink_rim_mask"],
-            callouts=roi_res["inspector_callout_boxes_xyxy"],
-            viewpoint=vp,
+        tbox = feats.get("target_building_box_xyxy")
+        target_callouts = filter_callouts_to_target_building(
+            roi_res["inspector_callout_boxes_xyxy"], tbox
         )
+        if self.icicle_detector_net is not None:
+            ice_boxes, ice_region = self.icicle_detector_net.predict(
+                rgb=rgb,
+                roof=feats["roof_mask"],
+                excluded=ov_mask | roi_res["ink_rim_mask"],
+                callouts=target_callouts,
+                target_building_box=tbox,
+                viewpoint=vp,
+            )
+            icicle_det_name = "neural_eave_seg_280x560_v1"
+        else:
+            ice_boxes, ice_region = detect_icicles(
+                rgb=rgb,
+                roof=feats["roof_mask"],
+                excluded=ov_mask | roi_res["ink_rim_mask"],
+                callouts=target_callouts,
+                viewpoint=vp,
+                target_building_box=tbox,
+            )
+            icicle_det_name = "coupled_callout_and_eave_comb_v3"
         geom_seam_ms = (time.perf_counter() - t_geo) * 1000.0
 
         # Legacy Phase 1 stacked judge & Beta calibration were fit on v6 518x518;
@@ -447,9 +474,10 @@ class RoofCheckEngine:
             "is_violation": dec["is_violation"],
             "roof_cleared": dec["roof_cleared"],
             "icicles_detected": bool(ice_boxes),
-            "icicle_detector": "callout_and_eave_fluted_taper_v2",
+            "icicle_detector": icicle_det_name,
             "icicle_search_region_found": ice_region,
             "icicle_boxes_xyxy": ice_boxes,
+            "target_building_box_xyxy": tbox,
             "roof_candidates": feats["n_roof_components"],
             "largest_snow_patch_frame_pct": round(feats["largest_blob_frame_frac"] * 100.0, 4),
             "needs_review": dec["needs_review"],
@@ -462,7 +490,7 @@ class RoofCheckEngine:
             "viewpoint_confidence": round(g_conf, 4),
             "cls_similarity": round(cls_sim, 4) if cls_sim is not None else None,
             "roi_source": roi_res["roi_source"],
-            "inspector_callout_boxes_xyxy": roi_res["inspector_callout_boxes_xyxy"],
+            "inspector_callout_boxes_xyxy": target_callouts,
             "raw_snow_score": round(feats["raw_score"], 4),
             "calibrated_snow_prob": dec["cal_prob"],
             "decision_confidence": dec["conf"],
