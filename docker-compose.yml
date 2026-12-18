@@ -1,7 +1,7 @@
 services:
   snowclearance:
     build: .
-    image: snowclearance:v8-phase2.1
+    image: snowclearance:v8.1-int8
     container_name: snowclearance-mlgate
     restart: unless-stopped
     # Verify 4 non-sibling physical P-core IDs on i9-14900KS via: lscpu -e=CPU,CORE,ONLINE
@@ -12,10 +12,10 @@ services:
       - "127.0.0.1:8080:8080"
     environment:
       CUDA_VISIBLE_DEVICES: ""
-      ROOFCHECK_MODEL_XML: /models/snowclearance_v8_corn_392.xml
-      ROOFCHECK_CAL_JSON: /app/configs/calibration.json
+      ROOFCHECK_MODEL_XML: /models/snowclearance_v8_1_phase2_corn392.xml
+      ROOFCHECK_CAL_JSON: /app/configs/calibration_v8_1.json
       ROOFCHECK_STACKED_JUDGE_JSON: /app/configs/phase1_stacked_judge.json
-      ROOFCHECK_MODEL_VERSION: snowclearance_v8_phase2_1
+      ROOFCHECK_MODEL_VERSION: snowclearance_v8_1_phase2_corn392_int8
       ROOFCHECK_INPUT_SIZE: "392"
       ROOFCHECK_THREADS: "4"
       ROOFCHECK_PCORE_ONLY: "true"

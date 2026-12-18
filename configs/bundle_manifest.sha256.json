@@ -1,18 +1,18 @@
 {
-  "bundle_version": "snowclearance_v8_phase2_1",
-  "backbone_checkpoint_lineage": "v8_phase2_corn392_real_plus_synth (Apache-2.0 DINOv2-S/14 + 4-class CORN; commercial-safe)",
+  "bundle_version": "snowclearance_v8_1_phase2_corn392_int8",
+  "backbone_checkpoint_lineage": "v8_1_phase2_corn392_real_plus_synth Selective NNCF INT8 (Apache-2.0 DINOv2-S/14 + 4-class CORN; commercial-safe)",
   "artifacts": {
     "model_xml": {
-      "filename": "snowclearance_v8_corn_392.xml",
-      "sha256": "c956407b27432893d999d05ea5e720fdb4617f708ab066a3d912ee9a45a796e8"
+      "filename": "snowclearance_v8_1_phase2_corn392.xml",
+      "sha256": "0b6294ac97bc751c932de3f769a273de75d1c21ccb50670fc712f4676a54eed0"
     },
     "model_bin": {
-      "filename": "snowclearance_v8_corn_392.bin",
-      "sha256": "b73f0c8d58f32531eb5ebbcea55d20d4b8bd88b298563d350d76a5fb78629e99"
+      "filename": "snowclearance_v8_1_phase2_corn392.bin",
+      "sha256": "e6580b01a1f11052f0532429e2ba3897f0a6f9f2da751e73869b6dd414132007"
     },
     "calibration_json": {
-      "filename": "calibration.json",
-      "sha256": "5cd72e1670d12ab4650bbb611141040e1fc5e1641d9290c8d687f915a28efe39"
+      "filename": "calibration_v8_1.json",
+      "sha256": "e2b643a585d6c5092b9cdcad538b240ec8a6b062792be220128c7c675b7712c9"
     },
     "stacked_judge_json": {
       "filename": "phase1_stacked_judge.json",
