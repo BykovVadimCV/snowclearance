@@ -95,7 +95,14 @@ def train_phase2_corn(
         tr_loss = 0.0
         steps = 0
 
-        for batch in train_loader:
+        loader_it = train_loader
+        try:
+            from tqdm.auto import tqdm
+            loader_it = tqdm(train_loader, desc=f"Epoch {epoch + 1}/{cfg.epochs}", unit="batch", leave=False)
+        except Exception:
+            pass
+
+        for batch in loader_it:
             imgs = batch["pixel_values"].to(dev, non_blocking=True)
             masks = batch["mask"].to(dev, non_blocking=True)
             roof_m = batch["roof_mask"].to(dev, non_blocking=True)
@@ -107,27 +114,34 @@ def train_phase2_corn(
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=(dev.type == "cuda")):
                 out = model(imgs)
-                l_corn = corn_ordinal_seg_loss(out["corn_logits"], masks, eave_band=eave_m, eave_boost=cfg.eave_loss_boost)
-                l_dice = eave_weighted_dice_boundary_loss(out["corn_logits"], masks, eave_band=eave_m, eave_boost=2.0)
-                l_eave = F.binary_cross_entropy_with_logits(out["eave_logits"], eave_m)
-                l_mil = roof_ordinal_mil_loss(out["corn_logits"], roof_m, tier_4)
-                l_gate = F.cross_entropy(out["gate_logits"], gate_y)
 
-                rt_valid = rt_y >= 0.0
-                l_rt = (
-                    F.binary_cross_entropy_with_logits(out["roof_type_logit"][rt_valid], rt_y[rt_valid])
-                    if rt_valid.any()
-                    else out["corn_logits"].sum() * 0.0
-                )
+            # Compute all ordinal/Dice/MIL losses in FP32 for AMP safety & numerical stability
+            corn_logits = out["corn_logits"].float()
+            eave_logits = out["eave_logits"].float()
+            gate_logits = out["gate_logits"].float()
+            rt_logit = out["roof_type_logit"].float()
 
-                loss = (
-                    l_corn
-                    + cfg.dice_boundary_weight * l_dice
-                    + cfg.eave_aux_weight * l_eave
-                    + cfg.mil_loss_weight * l_mil
-                    + cfg.gate_loss_weight * l_gate
-                    + cfg.roof_type_loss_weight * l_rt
-                )
+            l_corn = corn_ordinal_seg_loss(corn_logits, masks, eave_band=eave_m, eave_boost=cfg.eave_loss_boost)
+            l_dice = eave_weighted_dice_boundary_loss(corn_logits, masks, eave_band=eave_m, eave_boost=2.0)
+            l_eave = F.binary_cross_entropy_with_logits(eave_logits, eave_m)
+            l_mil = roof_ordinal_mil_loss(corn_logits, roof_m, tier_4)
+            l_gate = F.cross_entropy(gate_logits, gate_y)
+
+            rt_valid = rt_y >= 0.0
+            l_rt = (
+                F.binary_cross_entropy_with_logits(rt_logit[rt_valid], rt_y[rt_valid])
+                if rt_valid.any()
+                else corn_logits.sum() * 0.0
+            )
+
+            loss = (
+                l_corn
+                + cfg.dice_boundary_weight * l_dice
+                + cfg.eave_aux_weight * l_eave
+                + cfg.mil_loss_weight * l_mil
+                + cfg.gate_loss_weight * l_gate
+                + cfg.roof_type_loss_weight * l_rt
+            )
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)

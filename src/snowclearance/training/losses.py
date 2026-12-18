@@ -145,14 +145,14 @@ def roof_ordinal_mil_loss(
         k = max(12, int(round(n_px * top_frac)))
 
         vals_h = p_heavy_cond[b][rm]
-        bag_h = (0.70 * torch.topk(vals_h, k=min(k, n_px)).values.mean() + 0.30 * vals_h.mean()).clamp(1e-5, 1.0 - 1e-5)
+        bag_h = (0.70 * torch.topk(vals_h, k=min(k, n_px)).values.mean() + 0.30 * vals_h.mean()).float()
         y_heavy = torch.tensor(1.0 if t4 == 3 else 0.0, dtype=torch.float32, device=corn_logits.device)
-        losses.append(F.binary_cross_entropy(bag_h, y_heavy))
+        losses.append(F.binary_cross_entropy_with_logits(torch.logit(bag_h, eps=1e-5), y_heavy))
 
         if t4 == 0:
             vals_any = p_any_snow_cond[b][rm]
-            bag_any = (0.70 * torch.topk(vals_any, k=min(k, n_px)).values.mean() + 0.30 * vals_any.mean()).clamp(1e-5, 1.0 - 1e-5)
-            losses.append(0.5 * F.binary_cross_entropy(bag_any, torch.zeros_like(bag_any)))
+            bag_any = (0.70 * torch.topk(vals_any, k=min(k, n_px)).values.mean() + 0.30 * vals_any.mean()).float()
+            losses.append(0.5 * F.binary_cross_entropy_with_logits(torch.logit(bag_any, eps=1e-5), torch.zeros_like(bag_any)))
 
     if not losses:
         return corn_logits.sum() * 0.0
