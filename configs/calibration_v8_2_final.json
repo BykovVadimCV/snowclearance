@@ -1,0 +1,15 @@
+{
+  "type": "beta_calibration_kull2017",
+  "eps": 0.0001,
+  "C": 0.5,
+  "a_log_s": 1.376986,
+  "b_neg_log_1_minus_s": 0.357367,
+  "c_intercept": 1.89605,
+  "n_fit": 352,
+  "p_at_005_020_050": [
+    0.0988,
+    0.4402,
+    0.7666
+  ],
+  "is_phase2_corn": true
+}

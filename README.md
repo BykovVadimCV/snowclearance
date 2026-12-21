@@ -15,7 +15,7 @@ Production CPU-only (`0 MiB` GPU VRAM, OpenVINO INT8) rooftop snow-clearance and
 
 ## Quickstart
 
-Place `snowclearance_v8_1_phase2_corn392.xml` and `.bin` (or `snowclearance_v8_corn_392.xml` + `.bin`) in `./models/` (kept out of Git per `.gitignore`):
+Place `snowclearance_v8_2_final_corn392.xml` and `.bin` (or `snowclearance_v8_1_phase2_corn392.xml` + `.bin`) in `./models/` (kept out of Git per `.gitignore`):
 
 ```bash
 pip install -r requirements.txt
