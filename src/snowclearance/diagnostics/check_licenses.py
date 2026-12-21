@@ -16,6 +16,15 @@ BANNED_PATTERNS: tuple[tuple[str, str], ...] = (
     ("depth-anything-v2-large", "DA-V2 Base/Large weights are CC BY-NC 4.0 (only DA-V2-Small is Apache-2.0)."),
     ("_obj365", "Objects365-pretrained checkpoints carry non-commercial dataset restrictions; use pure COCO weights."),
     ("_obj2coco", "Objects365-pretrained checkpoints carry non-commercial dataset restrictions; use pure COCO weights."),
+    ("albumentationsx", "AlbumentationsX is AGPL-3.0; use torchvision.transforms.v2 (BSD) or OpenCV (Apache-2.0)."),
+    ("blenderproc", "BlenderProc is GPL-3.0; invoke standalone headless blender -b -P script.py instead."),
+    ("qwen2.5-vl-3b", "Qwen2.5-VL-3B carries non-commercial Qwen Research license; use Apache-2.0 Qwen3-VL-8B or Qwen2.5-VL-7B."),
+    ("paligemma", "PaliGemma carries custom Gemma Terms of Use outside Apache/MIT/BSD."),
+    ("unidepth", "UniDepth weights are CC BY-NC 4.0 (non-commercial)."),
+    ("metric3d", "Metric3D v2 weights lack an explicit commercial license."),
+    ("rf-detr-atto", "RF-DETR Atto/Femto/Pico/XL/2XL detection weights carry PML 1.0 (use Apache-2.0 N/S/M/L or Seg)."),
+    ("rf-detr-femto", "RF-DETR Atto/Femto/Pico/XL/2XL detection weights carry PML 1.0 (use Apache-2.0 N/S/M/L or Seg)."),
+    ("rf-detr-pico", "RF-DETR Atto/Femto/Pico/XL/2XL detection weights carry PML 1.0 (use Apache-2.0 N/S/M/L or Seg)."),
 )
 
 APPROVED_COCO_IMAGE_LICENSES: frozenset[int] = frozenset({4, 7, 8})  # CC BY 2.0, No known restrictions, US Gov
