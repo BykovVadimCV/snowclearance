@@ -90,9 +90,9 @@ class Config:
     verify_bundle_hashes: bool = _env_bool("ROOFCHECK_VERIFY_HASHES", False)
 
     # Verdict Mode:
-    #   strict_binary=False (recommended production mode): emits `needs_human_review` / `rejected_ood`
-    #   strict_binary=True  (legacy binary gate mode): maps in-domain roofs strictly to violation vs cleared
-    strict_binary: bool = _env_bool("ROOFCHECK_STRICT_BINARY", False)
+    #   strict_binary=True  (binary gate mode, default): maps every photo strictly to violation_* vs cleared
+    #   strict_binary=False (triage mode): may emit `needs_human_review` / `rejected_ood`
+    strict_binary: bool = _env_bool("ROOFCHECK_STRICT_BINARY", True)
 
     # CPU Pinning, Static Shape & Memory-Leak Hygiene (Contract Section 8)
     threads: int = int(os.getenv("ROOFCHECK_THREADS", "4"))

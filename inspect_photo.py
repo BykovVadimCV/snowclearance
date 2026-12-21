@@ -19,10 +19,11 @@ def main() -> None:
     parser.add_argument("--evidence", type=Path, default=None, help="Optional output annotated Russian JPEG path")
     parser.add_argument("--no-auto-roi", action="store_true", help="Disable colored outline & callout auto-routing")
     parser.add_argument("--roof-type", choices=("hard", "soft"), default="hard", help="Roof coating type")
-    parser.add_argument("--strict-binary", action="store_true", help="Force legacy binary verdict codes")
+    parser.add_argument("--strict-binary", action="store_true", default=True, help="Force binary verdict codes (default: enabled)")
+    parser.add_argument("--allow-ood", action="store_true", help="Allow needs_human_review / rejected_ood verdicts")
     args = parser.parse_args()
 
-    cfg = Config(strict_binary=args.strict_binary)
+    cfg = Config(strict_binary=False if args.allow_ood else args.strict_binary)
     engine = RoofCheckEngine(cfg)
     verdict, jpeg = engine.inspect(
         args.photo.read_bytes(),

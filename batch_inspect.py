@@ -23,10 +23,11 @@ def main() -> None:
     parser.add_argument("--model-xml", type=Path, default=None, help="Optional override path to OpenVINO .xml or .pt")
     parser.add_argument("--no-auto-roi", action="store_true", help="Disable colored outline & callout auto-routing")
     parser.add_argument("--no-evidence", action="store_true", help="Skip writing annotated evidence JPEGs")
-    parser.add_argument("--strict-binary", action="store_true", help="Force legacy binary verdict codes")
+    parser.add_argument("--strict-binary", action="store_true", default=True, help="Force binary verdict codes (default: enabled)")
+    parser.add_argument("--allow-ood", action="store_true", help="Allow needs_human_review / rejected_ood verdicts")
     args = parser.parse_args()
 
-    cfg_kwargs: dict = {"strict_binary": args.strict_binary}
+    cfg_kwargs: dict = {"strict_binary": False if args.allow_ood else args.strict_binary}
     if args.model_xml is not None:
         cfg_kwargs["model_xml"] = args.model_xml
     engine = RoofCheckEngine(Config(**cfg_kwargs))

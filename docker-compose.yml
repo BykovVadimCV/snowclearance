@@ -17,6 +17,7 @@ services:
       ROOFCHECK_STACKED_JUDGE_JSON: /app/configs/phase1_stacked_judge.json
       ROOFCHECK_MODEL_VERSION: snowclearance_v8_2_final_corn392_int8
       ROOFCHECK_INPUT_SIZE: "392"
+      ROOFCHECK_STRICT_BINARY: "true"
       ROOFCHECK_THREADS: "4"
       ROOFCHECK_PCORE_ONLY: "true"
       ROOFCHECK_CPU_CACHE_CAPACITY: "16"
