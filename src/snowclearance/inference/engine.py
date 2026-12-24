@@ -405,13 +405,27 @@ class RoofCheckEngine:
         seg, gate, cls_emb, patch_tokens, eave_logits, roof_type_logit = self._run_model(inp)
         infer_ms = (time.perf_counter() - t_inf) * 1000.0
 
+        g_probs = softmax(gate, axis=-1)
+        g_idx = int(np.argmax(g_probs))
+        vp = BUCKETS[g_idx]
+        g_conf = float(g_probs[g_idx])
+        if is_cctv and vp == "elevated_oblique":
+            vp = "cctv_overlook"
+
         t_depth = time.perf_counter()
         depth_map = None
         fused_roof_prob = None
         ground_prob = None
         if seg.shape[0] == 4 and patch_tokens is not None:
-            if self.roof_verifier is not None and self.depth_runner is not None:
+            # Skip ground/parking-lot veto on confident close-up on_roof worker photos where flat
+            # roof planes directly in front of the camera share depth-gradient geometry with pavement.
+            apply_ground_veto = self.ground_filter is not None and not (vp == "on_roof" and g_conf >= 0.70)
+            ground_needs_depth = bool(
+                apply_ground_veto and getattr(self.ground_filter, "feature_dim", 1152) in (776, 1160)
+            )
+            if self.depth_runner is not None and (self.roof_verifier is not None or ground_needs_depth):
                 depth_map = self.depth_runner.predict(im)
+            if self.roof_verifier is not None and depth_map is not None:
                 rgb_392 = np.asarray(im.resize((392, 392), Image.Resampling.BILINEAR))
                 s_min, s_max = float(seg.min()), float(seg.max())
                 s_sum = float(seg.sum(axis=0).mean())
@@ -426,7 +440,7 @@ class RoofCheckEngine:
                     seg_probs_4c=seg_probs_raw,
                     patch_tokens=patch_tokens,
                 )
-            if self.ground_filter is not None:
+            if apply_ground_veto and (not ground_needs_depth or depth_map is not None):
                 ground_prob = self.ground_filter.predict_ground_prob(
                     patch_tokens=patch_tokens,
                     depth_map=depth_map,
@@ -450,13 +464,6 @@ class RoofCheckEngine:
         pred_roof_type = (
             ("soft" if roof_type_logit >= 0.0 else "hard") if roof_type_logit is not None else None
         )
-
-        g_probs = softmax(gate, axis=-1)
-        g_idx = int(np.argmax(g_probs))
-        vp = BUCKETS[g_idx]
-        g_conf = float(g_probs[g_idx])
-        if is_cctv and vp == "elevated_oblique":
-            vp = "cctv_overlook"
 
         # Legacy Phase 1 `calibration.json` CLS-OOD prototypes were computed on v6 518x518 weights;
         # skip them on v8 4-class CORN models unless calibration.json explicitly matches Phase 2.

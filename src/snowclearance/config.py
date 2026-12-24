@@ -108,7 +108,7 @@ class Config:
     )
     enable_roof_verifier: bool = _env_bool("ROOFCHECK_ENABLE_ROOF_VERIFIER", True)
     enable_ground_veto: bool = _env_bool("ROOFCHECK_ENABLE_GROUND_VETO", True)
-    ground_veto_thresh: float = float(os.getenv("ROOFCHECK_GROUND_VETO_THRESH", "0.85"))
+    ground_veto_thresh: float = float(os.getenv("ROOFCHECK_GROUND_VETO_THRESH", "0.92"))
     cal_json: Path | None = _default_path(
         "ROOFCHECK_CAL_JSON",
         "/app/configs/calibration_v8_2_final.json",
