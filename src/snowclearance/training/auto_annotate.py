@@ -205,6 +205,10 @@ def build_4class_multiteacher_mask(
 
     mask = np.full((h, w), IGNORE_INDEX, dtype=np.uint8)
     mask[valid & (p_roof <= 0.15)] = 0
+    if bucket != "on_roof":
+        sky_band = np.zeros((h, w), dtype=bool)
+        sky_band[: max(1, int(round(0.20 * h))), :] = True
+        mask[valid & sky_band & (p_roof < 0.35) & (gmag <= 10.0)] = 0
 
     roof_mask = valid & (p_roof >= 0.55)
     roof_frac = float(roof_mask.sum()) / max(int(valid.sum()), 1)

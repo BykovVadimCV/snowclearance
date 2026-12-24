@@ -592,3 +592,38 @@ def test_phase2_on_roof_frost_veto(tmp_path: Path):
     assert v_pos["code"] == "violation_snow"
 
 
+def test_track02_v3_sky_negatives_corn_int8_ops_and_notebook_guards():
+    from snowclearance.training.export_openvino import SELECTIVE_INT8_FP32_OPS
+
+    # 1) Upper-frame low-gradient sky (0.15 < p_roof < 0.35) becomes explicit class 0 on non-on_roof buckets
+    rgb = np.full((64, 64, 3), 220, dtype=np.uint8)
+    roof_p = np.full((64, 64), 0.25, dtype=np.float32)  # ambiguous halo (previously 255 ignore everywhere)
+    roof_p[28:56, 12:52] = 0.90
+    snow_p = np.zeros((64, 64), dtype=np.float32)
+    m_oblique, _, _ = build_4class_multiteacher_mask(rgb, roof_p, snow_p, tier_4=0, bucket="elevated_oblique")
+    assert int((m_oblique[:12, :] == 0).sum()) == 12 * 64
+    assert int((m_oblique[20:26, :10] == IGNORE_INDEX).sum()) == 6 * 10  # below top 20% remains ignore
+
+    # on_roof is exempt so upper-frame snowbanks are never forced to bg
+    m_on_roof, _, _ = build_4class_multiteacher_mask(rgb, roof_p, snow_p, tier_4=0, bucket="on_roof")
+    assert int((m_on_roof[:12, :] == 0).sum()) == 0
+
+    # 2) CORN probability arithmetic ops are protected in FP32 during NNCF INT8 export
+    for op in ("Sigmoid", "Subtract", "Multiply", "Divide"):
+        assert op in SELECTIVE_INT8_FP32_OPS
+
+    # 3) Track 2 v3 notebook structural safeguards
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "RoofCheck_Retrain_02_Snow_Frost_CORN_Distill.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    src = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
+    assert 'Path("/content/snowclearance_repo")' in src
+    assert 'Path("/content/snowclearance")' not in src
+    assert '("scipy", "scipy")' in src
+    assert "VERIFIED_SNOW_BENCH_ZIP" in src
+    assert 'if t4 == 3 and r.get("source") == "vlm_triage":' in src
+    assert "kd_mask = ((t4s[:, None, None] == 0) & (masks == 1)).float()" in src
+    assert "measure_corn_int8_fp16_drift" in src
+    assert "non_on_roof_top20_sky_heavy_snow_mean_pct" in src
+
+
+

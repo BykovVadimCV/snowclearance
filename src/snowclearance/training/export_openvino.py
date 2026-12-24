@@ -5,11 +5,12 @@ import hashlib
 import json
 import math
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
-import torch
 
-from .models_dpt_corn import DINOv2SmallDPTCORNWithHeads, ExportableDPTCORNWrapper
+if TYPE_CHECKING:
+    from .models_dpt_corn import DINOv2SmallDPTCORNWithHeads
 
 NAMED_OUTPUTS = (
     "seg_probs_4c",
@@ -25,6 +26,10 @@ SELECTIVE_INT8_FP32_OPS = (
     "Softmax",
     "MVN",
     "Gelu",
+    "Sigmoid",
+    "Subtract",
+    "Multiply",
+    "Divide",
 )
 
 
@@ -80,6 +85,9 @@ def export_selective_int8_bundle(
     """Export named FP16 + Selective Mixed-Precision NNCF INT8 OpenVINO IRs and SHA-256 manifest."""
     import nncf
     import openvino as ov
+    import torch
+
+    from .models_dpt_corn import ExportableDPTCORNWrapper
 
     out_dir.mkdir(parents=True, exist_ok=True)
     fp16_xml = out_dir / "fp16" / f"{model_stem}.xml"
@@ -147,3 +155,45 @@ def export_selective_int8_bundle(
     manifest_path = out_dir / "bundle_manifest.sha256.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return {"fp16_xml": str(fp16_xml), "int8_xml": str(int8_xml), "manifest": str(manifest_path)}
+
+
+def measure_corn_int8_fp16_drift(
+    fp16_xml: Path | str,
+    int8_xml: Path | str,
+    sample_inputs: list[np.ndarray],
+) -> dict:
+    """Measure per-class argmax IoU agreement and max prob L1 drift between FP16 and INT8 CORN models."""
+    import openvino as ov
+
+    core = ov.Core()
+    req_fp16 = core.compile_model(core.read_model(str(fp16_xml)), "CPU").create_infer_request()
+    req_int8 = core.compile_model(core.read_model(str(int8_xml)), "CPU").create_infer_request()
+
+    inter = np.zeros(4, dtype=np.float64)
+    union = np.zeros(4, dtype=np.float64)
+    abs_diffs: list[float] = []
+    for x in sample_inputs:
+        out_f = list(req_fp16.infer({0: x}, share_inputs=False, share_outputs=False).values())[0]
+        out_q = list(req_int8.infer({0: x}, share_inputs=False, share_outputs=False).values())[0]
+        pf = np.asarray(out_f, dtype=np.float32)[0]
+        pq = np.asarray(out_q, dtype=np.float32)[0]
+        abs_diffs.append(float(np.abs(pf - pq).mean()))
+        af = pf.argmax(axis=0)
+        aq = pq.argmax(axis=0)
+        for c in range(4):
+            inter[c] += float(((af == c) & (aq == c)).sum())
+            union[c] += float(((af == c) | (aq == c)).sum())
+
+    names = ("bg", "bare", "frost", "heavy")
+    ious = {
+        names[c]: (round(float(inter[c] / union[c]), 4) if union[c] > 0 else 1.0)
+        for c in range(4)
+    }
+    frost_heavy_min_iou = min(ious["frost"], ious["heavy"])
+    return {
+        "n_samples": len(sample_inputs),
+        "class_iou_agreement": ious,
+        "frost_heavy_min_iou": frost_heavy_min_iou,
+        "frost_heavy_max_drift": round(1.0 - frost_heavy_min_iou, 4),
+        "mean_prob_l1": round(float(np.mean(abs_diffs)) if abs_diffs else 0.0, 5),
+    }
