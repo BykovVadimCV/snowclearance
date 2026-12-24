@@ -626,4 +626,74 @@ def test_track02_v3_sky_negatives_corn_int8_ops_and_notebook_guards():
     assert "non_on_roof_top20_sky_heavy_snow_mean_pct" in src
 
 
+def test_track07_fused_roof_verifier_trainer_and_notebook(tmp_path: Path):
+    from snowclearance.inference.roof_verifier import FusedRoofVerifier, extract_depth_rgb_features
+    from snowclearance.training.roof_verifier_trainer import (
+        build_hard_negative_zones,
+        eval_verifier_logits_on_pixels,
+        fit_constrained_fusion_weights,
+        fit_linear_depth_head,
+        sample_verifier_training_pixels,
+        save_fused_roof_verifier_bundle,
+    )
+
+    rng = np.random.default_rng(7)
+    rgb = np.full((392, 392, 3), 120, dtype=np.uint8)
+    rgb[:80, :, :] = 225  # smooth bright upper sky
+    depth = np.full((294, 294), 0.30, dtype=np.float32)
+    depth[180:, :] = 0.85  # close foreground balcony/railing
+    seg = np.zeros((4, 392, 392), dtype=np.float32)
+    seg[0] = 0.80
+    seg[0, 120:260, 100:290] = 0.10
+    seg[0, :60, :120] = 0.40  # simulated v8.2 sky bleed (p_roof=0.60)
+    seg[1] = 1.0 - seg[0]
+    tokens = rng.normal(0.0, 0.2, size=(384, 28, 28)).astype(np.float32)
+    tokens[:, 8:19, 7:21] += 1.5  # distinct roof token cluster
+
+    gt = np.zeros((392, 392), dtype=np.uint8)
+    gt[120:260, 100:290] = 1
+
+    zones = build_hard_negative_zones(rgb, np.full((392, 392), 0.80, dtype=np.float32), gt, 1.0 - seg[0], bucket="elevated_oblique")
+    assert zones["sky"].sum() > 1000
+    assert zones["balcony_fg"].sum() > 1000
+    assert zones["v82_bleed"].sum() > 1000
+
+    samp = sample_verifier_training_pixels(rgb, depth, seg, tokens, gt, rng, bucket="elevated_oblique")
+    X_i, y_i, w_i = samp["interior"]
+    X_e, y_e, w_e = samp["edge"]
+    assert X_i.shape[1] == 396 and X_e.shape[1] == 396
+    assert y_i.min() == 0 and y_i.max() == 1
+    assert y_e.min() == 0 and y_e.max() == 1
+
+    w_int, b_int = fit_linear_depth_head(X_i, y_i, sample_weight=w_i)
+    w_edg, b_edg = fit_linear_depth_head(X_e, y_e, sample_weight=w_e)
+    assert w_int.shape == (396,) and w_edg.shape == (396,)
+
+    tok, dense = extract_depth_rgb_features(rgb, depth, seg, tokens)
+    ys = np.array([150, 180, 200, 20, 40, 350], dtype=np.int32)
+    xs = np.array([150, 200, 220, 40, 80, 200], dtype=np.int32)
+    z_v82 = np.array([2.0, 2.0, 2.0, 0.4, 0.4, -1.4], dtype=np.float32)
+    z_int = eval_verifier_logits_on_pixels(tok, dense, w_int, b_int, ys, xs)
+    z_edg = eval_verifier_logits_on_pixels(tok, dense, w_edg, b_edg, ys, xs)
+    y_val = np.array([1, 1, 1, 0, 0, 0], dtype=np.int32)
+    fus = fit_constrained_fusion_weights(z_v82, z_int, z_edg, y_val)
+    assert fus.shape == (4,) and np.all(fus[:3] > 0.0)
+
+    info = save_fused_roof_verifier_bundle(tmp_path, w_int, b_int, w_edg, b_edg, fus)
+    verifier = FusedRoofVerifier(Path(info["interior_npz"]), Path(info["edge_npz"]), Path(info["fusion_npy"]))
+    prob = verifier.predict_roof_prob(rgb, depth, seg, tokens)
+    assert prob.shape == (392, 392)
+    assert float(prob[150:230, 130:260].mean()) > float(prob[:60, :120].mean())
+
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "RoofCheck_Retrain_07_Fused_Roof_Verifier_Sky_Balcony_Hardening.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    src = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
+    assert 'Path("/content/snowclearance_repo")' in src
+    assert "VERIFIED_SNOW_BENCH_ZIP" in src
+    assert "roof_verifier_interior.npz" in src
+    assert "roof_verifier_edge.npz" in src
+    assert "roof_verifier_fusion.npy" in src
+
+
+
 
