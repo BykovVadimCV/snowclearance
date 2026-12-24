@@ -247,6 +247,8 @@ async def healthz():
         "ir_outputs": ENGINE.ir_outputs,
         "calibrator": ENGINE.calibrator.kind,
         "stacked_judge_loaded": ENGINE.stacked_judge.loaded,
+        "roof_verifier_loaded": ENGINE.roof_verifier is not None,
+        "ground_filter_loaded": ENGINE.ground_filter is not None,
         "cls_ood_guard": ENGINE.calibrator.has_cls_ood_guard,
         "cls_ood_threshold": ENGINE.calibrator.cls_threshold,
         "strict_binary": CFG.strict_binary,

@@ -61,10 +61,12 @@ def main() -> None:
                     "decision_confidence": verdict.get("decision_confidence"),
                     "roof_area_pct": verdict.get("roof_area_pct"),
                     "snow_area_on_roof_pct": verdict.get("snow_area_on_roof_pct"),
-                    "frost_area_on_roof_pct": verdict.get("frost_area_on_roof_pct"),
-                    "icicle_count": verdict.get("icicle_count", 0),
-                    "callout_count": verdict.get("callout_count", 0),
-                    "viewpoint_bucket": verdict.get("viewpoint_bucket"),
+                    "frost_area_on_roof_pct": verdict.get("thin_frost_on_roof_pct", 0.0),
+                    "icicle_count": len(verdict.get("icicle_boxes_xyxy") or []),
+                    "callout_count": len(verdict.get("inspector_callout_boxes_xyxy") or []),
+                    "viewpoint_bucket": verdict.get("viewpoint"),
+                    "roof_verifier_active": verdict.get("roof_verifier_active", False),
+                    "ground_veto_removed_pct": verdict.get("ground_veto_removed_pct", 0.0),
                 }
             )
             if jpeg and not args.no_evidence:

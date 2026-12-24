@@ -514,7 +514,22 @@ def extract_roof_and_eave_features(
         # Customer explicitly outlined a distant/hazy roof: relax FPN cutoff inside the outline
         roof_raw = valid & (((p_clean + p_snow) >= 0.18) | (p_bg <= 0.85))
 
-    snow_raw = roof_raw & (pred == 2) & (p_snow >= cfg.pixel_snow_thresh) & (p_bg <= cfg.max_viol_bg_prob)
+    if frost_prob is not None:
+        p_bare_est = np.clip(p_clean - frost_prob, 0.0, 1.0)
+        snow_raw = (
+            roof_raw
+            & (p_bg <= cfg.max_viol_bg_prob)
+            & (
+                ((pred == 2) & (p_snow >= cfg.pixel_snow_thresh))
+                | (
+                    (p_snow >= cfg.corn_heavy_pixel_thresh)
+                    & (p_snow >= p_bare_est)
+                    & ((p_snow + frost_prob) >= 0.55)
+                )
+            )
+        )
+    else:
+        snow_raw = roof_raw & (pred == 2) & (p_snow >= cfg.pixel_snow_thresh) & (p_bg <= cfg.max_viol_bg_prob)
     if not has_roi:
         roof_raw, snow_raw = _rescue_contiguous_on_roof_snowbank(
             rgb, gray, rel_lum, gmag, roof_raw, snow_raw, valid, vp

@@ -43,6 +43,7 @@ def _default_model_path() -> Path:
     if raw:
         return Path(raw)
     for rel in (
+        "snowclearance_v9_corn392.xml",
         "snowclearance_v8_2_final_corn392.xml",
         "snowclearance_v8_1_phase2_corn392.xml",
         "snowclearance_v8_corn_392.xml",
@@ -57,25 +58,63 @@ def _default_model_path() -> Path:
     return _repo_root() / "models/snowclearance_v8_2_final_corn392.xml"
 
 
+def _default_stacked_judge_path() -> Path | None:
+    raw = os.getenv("ROOFCHECK_STACKED_JUDGE_JSON")
+    if raw:
+        return Path(raw)
+    for rel in ("phase2_stacked_judge.json", "phase1_stacked_judge.json"):
+        cp = Path("/app/configs") / rel
+        if cp.is_file():
+            return cp
+        lp = _repo_root() / "configs" / rel
+        if lp.is_file():
+            return lp
+    return _repo_root() / "configs/phase1_stacked_judge.json"
+
+
 @dataclass(frozen=True)
 class Config:
-    # Model & Calibration Artifacts (supports 6-output v8/v8.1/v8.2 4-class CORN IRs OR legacy 2..4-output v6 IRs)
+    # Model & Calibration Artifacts (supports 6-output v8/v8.1/v8.2/v9 4-class CORN IRs OR legacy 2..4-output v6 IRs)
     model_xml: Path = _default_model_path()
     icicle_model_xml: Path | None = _optional_default_path(
         "ROOFCHECK_ICICLE_MODEL_XML",
         "/models/icicle_eave_v1_int8.xml",
         "models/icicle_eave_v1_int8.xml",
     )
+    depth_model_path: Path | None = _optional_default_path(
+        "ROOFCHECK_DEPTH_MODEL_PATH",
+        "/models/depth_anything_v2_small.onnx",
+        "models/depth_anything_v2_small.onnx",
+    )
+    roof_verifier_interior_npz: Path | None = _optional_default_path(
+        "ROOFCHECK_ROOF_VERIFIER_INTERIOR_NPZ",
+        "/models/roof_verifier_interior.npz",
+        "models/roof_verifier_interior.npz",
+    )
+    roof_verifier_edge_npz: Path | None = _optional_default_path(
+        "ROOFCHECK_ROOF_VERIFIER_EDGE_NPZ",
+        "/models/roof_verifier_edge.npz",
+        "models/roof_verifier_edge.npz",
+    )
+    roof_verifier_fusion_npy: Path | None = _optional_default_path(
+        "ROOFCHECK_ROOF_VERIFIER_FUSION_NPY",
+        "/models/roof_verifier_fusion.npy",
+        "models/roof_verifier_fusion.npy",
+    )
+    ground_veto_xml: Path | None = _optional_default_path(
+        "ROOFCHECK_GROUND_VETO_XML",
+        "/models/ground_token_veto.xml",
+        "models/ground_token_veto.xml",
+    )
+    enable_roof_verifier: bool = _env_bool("ROOFCHECK_ENABLE_ROOF_VERIFIER", True)
+    enable_ground_veto: bool = _env_bool("ROOFCHECK_ENABLE_GROUND_VETO", True)
+    ground_veto_thresh: float = float(os.getenv("ROOFCHECK_GROUND_VETO_THRESH", "0.85"))
     cal_json: Path | None = _default_path(
         "ROOFCHECK_CAL_JSON",
         "/app/configs/calibration_v8_2_final.json",
         "configs/calibration_v8_2_final.json",
     )
-    stacked_judge_json: Path | None = _default_path(
-        "ROOFCHECK_STACKED_JUDGE_JSON",
-        "/app/configs/phase1_stacked_judge.json",
-        "configs/phase1_stacked_judge.json",
-    )
+    stacked_judge_json: Path | None = _default_stacked_judge_path()
     bundle_manifest_json: Path | None = _default_path(
         "ROOFCHECK_BUNDLE_MANIFEST_JSON",
         "/app/configs/bundle_manifest.sha256.json",
@@ -109,6 +148,7 @@ class Config:
     # Semantic Mask Extraction
     max_roof_bg_prob: float = float(os.getenv("ROOFCHECK_MAX_ROOF_BG_PROB", "0.25"))
     pixel_snow_thresh: float = float(os.getenv("ROOFCHECK_PIXEL_SNOW_THRESH", "0.55"))
+    corn_heavy_pixel_thresh: float = float(os.getenv("ROOFCHECK_CORN_HEAVY_PIXEL_THRESH", "0.48"))
     max_viol_bg_prob: float = float(os.getenv("ROOFCHECK_MAX_VIOL_BG_PROB", "0.22"))
     min_roof_comp_frame_frac: float = float(os.getenv("ROOFCHECK_MIN_ROOF_COMP_FRAC", "0.015"))
 

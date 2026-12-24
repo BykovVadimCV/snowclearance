@@ -4,6 +4,8 @@ models/*.xml
 models/*.onnx
 models/*.pt
 models/*.pth
+models/*.npz
+models/*.npy
 *.pt
 *.pth
 *.onnx

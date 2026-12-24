@@ -88,11 +88,22 @@ class Phase1StackedJudge:
     def __init__(self, judge_path: Path | None):
         self.loaded = False
         self.uses_tokens = False
+        self.is_phase2_corn = False
+        self.decision_threshold = 0.50
         if not judge_path or not judge_path.is_file():
             return
         data = json.loads(judge_path.read_text(encoding="utf-8"))
-        if data.get("schema") != "roofcheck_phase1_stacked_judge_v1":
+        if data.get("schema") not in (
+            "roofcheck_phase1_stacked_judge_v1",
+            "roofcheck_phase2_stacked_judge_v2",
+        ):
             return
+        self.is_phase2_corn = bool(
+            data.get("is_phase2_corn", False)
+            or data.get("schema") == "roofcheck_phase2_stacked_judge_v2"
+        )
+        if data.get("decision_threshold") is not None:
+            self.decision_threshold = float(data["decision_threshold"])
 
         self.feature_names: list[str] = list(data["tabular_feature_names"])
         self.tab_mean = np.asarray(data["tab_scaler_mean"], dtype=np.float32)
@@ -220,43 +231,71 @@ def decide_moscow_code_verdict(
             "is_violation": False,
             "roof_cleared": True if cfg.strict_binary else None,
             "is_ood": False,
-            "needs_review": True,
-            "review_reasons": ["bottom_up_facade_view"],
+            "needs_review": not cfg.strict_binary,
+            "review_reasons": [] if cfg.strict_binary else ["bottom_up_facade_view"],
             "diag": {**stack_diag, "fails": ["bottom_up_deferred"]},
         }
 
-    # 2) Strict Domain & OOD Guards (25% street-snow CLS-OOD bypass REMOVED; only explicit ROI overrides)
+    # 2) Strict Domain & OOD Guards (icicles always take precedence over OOD; explicit ROI overrides OOD)
     if cls_sim is not None and cls_thresh is not None and cls_sim < cls_thresh and not has_roi:
+        if has_icicles:
+            return {
+                "code": "violation_icicle",
+                "title": viol_ice_title,
+                "reason": "Обнаружены сосульки или наледь в зоне осмотра.",
+                "conf": 0.86,
+                "cal_prob": round(beta_p, 4),
+                "is_violation": True,
+                "roof_cleared": False,
+                "is_ood": False,
+                "needs_review": False,
+                "review_reasons": [],
+                "diag": {**stack_diag, "fails": ["cls_ood"], "icicle_violation": True},
+            }
         code = "cleared" if cfg.strict_binary else "rejected_ood"
         title = clear_title if cfg.strict_binary else "ВНЕ ДОМЕНА (КАДР ОТКЛОНЁН)"
         return {
             "code": code,
             "title": title,
             "reason": "Вне домена кровель (CLS-OOD) — требуется релевантный снимок кровли.",
-            "conf": round(max(0.70, 1.0 - cls_sim), 4),
+            "conf": round(max(0.65, 1.0 - cls_sim), 4),
             "cal_prob": 0.0,
             "is_violation": False,
-            "roof_cleared": None,
-            "is_ood": True,
-            "needs_review": True,
-            "review_reasons": ["cls_ood"],
+            "roof_cleared": True if cfg.strict_binary else None,
+            "is_ood": not cfg.strict_binary,
+            "needs_review": not cfg.strict_binary,
+            "review_reasons": [] if cfg.strict_binary else ["cls_ood"],
             "diag": {**stack_diag, "fails": ["cls_ood"]},
         }
 
     if vp == "junk_ood" and gate_conf >= 0.50 and not in_domain_roof and not has_roi:
+        if has_icicles:
+            return {
+                "code": "violation_icicle",
+                "title": viol_ice_title,
+                "reason": "Обнаружены сосульки или наледь в зоне осмотра.",
+                "conf": 0.86,
+                "cal_prob": round(beta_p, 4),
+                "is_violation": True,
+                "roof_cleared": False,
+                "is_ood": False,
+                "needs_review": False,
+                "review_reasons": [],
+                "diag": {**stack_diag, "fails": ["junk_ood"], "icicle_violation": True},
+            }
         code = "cleared" if cfg.strict_binary else "rejected_ood"
         title = clear_title if cfg.strict_binary else "НЕРЕЛЕВАНТНЫЙ КАДР"
         return {
             "code": code,
             "title": title,
             "reason": "Нерелевантный кадр — проверяемая кровля не обнаружена.",
-            "conf": round(gate_conf, 4),
-            "cal_prob": 0.0,
+            "conf": round(float(np.clip(gate_conf, 0.55, 0.90)), 4),
+            "cal_prob": round(float(np.clip(1.0 - gate_conf, 0.10, 0.45)), 4),
             "is_violation": False,
-            "roof_cleared": None,
-            "is_ood": True,
-            "needs_review": True,
-            "review_reasons": ["junk_ood"],
+            "roof_cleared": True if cfg.strict_binary else None,
+            "is_ood": not cfg.strict_binary,
+            "needs_review": not cfg.strict_binary,
+            "review_reasons": [] if cfg.strict_binary else ["junk_ood"],
             "diag": {**stack_diag, "fails": ["junk_ood"]},
         }
 
@@ -278,35 +317,46 @@ def decide_moscow_code_verdict(
             }
         in_domain_on_roof = (vp == "on_roof") and (gate_conf >= 0.85) and in_domain_cls
         if cfg.strict_binary:
-            code, title, is_ood_flag = "cleared", clear_title, True
+            code, title, is_ood_flag = "cleared", clear_title, False
         elif in_domain_on_roof:
             code, title, is_ood_flag = "needs_human_review", "ПРОВЕРКА ОПЕРАТОРА (НИЗКАЯ МАСКА КРОВЛИ)", False
         else:
             code, title, is_ood_flag = "rejected_ood", "КРОВЛЯ НЕ ОБНАРУЖЕНА", True
+        low_roof_p = float(np.clip(0.35 * beta_p + 0.12, 0.10, 0.45)) if cfg.strict_binary else 0.0
         return {
             "code": code,
             "title": title,
             "reason": "Площадь кровли в кадре недостаточна для автоматической оценки.",
-            "conf": round(max(0.65, 1.0 - feats["roof_frac"]), 4),
-            "cal_prob": 0.0,
+            "conf": round(1.0 - low_roof_p, 4) if cfg.strict_binary else round(max(0.65, 1.0 - feats["roof_frac"]), 4),
+            "cal_prob": round(low_roof_p, 4),
             "is_violation": False,
-            "roof_cleared": None,
+            "roof_cleared": True if cfg.strict_binary else None,
             "is_ood": is_ood_flag,
-            "needs_review": True,
-            "review_reasons": ["low_roof_area"],
+            "needs_review": not cfg.strict_binary,
+            "review_reasons": [] if cfg.strict_binary else ["low_roof_area"],
             "diag": {**stack_diag, "fails": ["low_roof_area"]},
         }
 
     # 3) Moscow Code Rule 1: Snowbank, Panel-Bridged, and Eave-Edge Qualification
     fails: list[str] = []
     review_reasons: list[str] = []
-    if feats.get("ambiguous_multi_roof"):
+    if feats.get("ambiguous_multi_roof") and not cfg.strict_binary:
         review_reasons.append("ambiguous_multi_roof")
 
-    # Unmarked tiny-component guard (blocks <4.5% foreground camera-bracket snow caps like MMC_hd_TSAO_102_0)
+    # Unmarked tiny-component guard (blocks <4.5% foreground camera-bracket snow caps like MMC_hd_TSAO_102_0).
+    # When the depth-aware fused roof verifier is active on an elevated/CCTV scene and confirms a dense
+    # matte snowpack on a distant roof (>=2.5% frame), keep it rather than treating it as a bracket cap.
+    depth_verified_distant_roof = (
+        bool(feats.get("roof_verifier_active", False))
+        and vp in ("elevated_oblique", "cctv_overlook")
+        and feats["roof_frac"] >= 0.025
+        and feats["largest_blob_fill"] >= 0.20
+        and float(feats.get("matte_dome_in_snow", 0.0)) >= 0.75
+    )
     unmarked_tiny_occlusion = (
         not has_roi
         and not has_callouts
+        and not depth_verified_distant_roof
         and feats["roof_frac"] < 0.045
         and feats["largest_blob_frame_frac"] < cfg.min_bank_frame_frac
     )
@@ -384,7 +434,28 @@ def decide_moscow_code_verdict(
         fails.append("splattered_frost")
 
     # Fuse neural probability (`stacked_p` & `beta_p`) with physical matte-dome evidence for calibrated confidence
-    neural_p = 0.55 * stacked_p + 0.45 * beta_p if stacked_p is not None else beta_p
+    use_phase2_judge = bool(
+        stacked_judge is not None and stacked_judge.loaded and stacked_judge.is_phase2_corn and stacked_p is not None
+    )
+    if use_phase2_judge and stacked_p is not None:
+        neural_p = float(stacked_p)
+    elif stacked_p is not None:
+        neural_p = 0.55 * stacked_p + 0.45 * beta_p
+    else:
+        neural_p = beta_p
+
+    # When a trained Phase-2 token stacked judge is active and confident above its calibrated threshold,
+    # allow it to rescue real thick snow that slipped below `insufficient_bank_or_eave_area` while preserving
+    # physical seam/frost guards.
+    if (
+        use_phase2_judge
+        and stacked_p is not None
+        and stacked_p >= stacked_judge.decision_threshold
+        and not (visible_seams or frost_blotchy or translucent_green)
+        and fails == ["insufficient_bank_or_eave_area"]
+        and (feats["snow_frac"] + feats.get("thin_frost_frac", 0.0)) >= 0.15
+    ):
+        fails = []
 
     diag = {
         **stack_diag,
@@ -397,12 +468,17 @@ def decide_moscow_code_verdict(
         "eave_hazard": eave_hazard,
         "visible_periodic_seams": visible_seams,
         "frost_blotchy_metal_visible": frost_blotchy,
+        "phase2_judge_active": use_phase2_judge,
         "fails": fails,
     }
 
     # 5) Emit Final Calibrated Verdict Across Snow + Icicles
     if not fails:
-        eff_p = max(neural_p, min(0.99, 0.55 + 0.45 * max(dome_in_snow, feats["snow_frac"])))
+        if use_phase2_judge:
+            eff_p = float(np.clip(neural_p, 0.52, 0.995))
+        else:
+            phys_p = min(0.95, 0.52 + 0.43 * max(0.75 * dome_in_snow, feats["snow_frac"]))
+            eff_p = float(np.clip(0.50 * neural_p + 0.50 * phys_p, 0.52, 0.985))
         title = viol_both_title if has_icicles else viol_snow_title
         if has_icicles:
             reason = "Обнаружен снежный покров на кровле и сосульки/наледь на свесах."
@@ -414,13 +490,13 @@ def decide_moscow_code_verdict(
             "code": "violation_snow",
             "title": title,
             "reason": reason,
-            "conf": round(float(np.clip(eff_p, 0.55, 0.999)), 4),
+            "conf": round(float(eff_p), 4),
             "cal_prob": round(float(eff_p), 4),
             "is_violation": True,
             "roof_cleared": False,
             "is_ood": False,
-            "needs_review": bool(review_reasons),
-            "review_reasons": review_reasons,
+            "needs_review": False if cfg.strict_binary else bool(review_reasons),
+            "review_reasons": [] if cfg.strict_binary else review_reasons,
             "diag": diag,
         }
 
@@ -435,23 +511,33 @@ def decide_moscow_code_verdict(
             "is_violation": True,
             "roof_cleared": False,
             "is_ood": False,
-            "needs_review": bool(review_reasons),
-            "review_reasons": review_reasons,
+            "needs_review": False if cfg.strict_binary else bool(review_reasons),
+            "review_reasons": [] if cfg.strict_binary else review_reasons,
             "diag": {**diag, "icicle_violation": True},
         }
 
-    # Both snow and icicles cleared: compute physically consistent cleared posterior (never 0%!)
-    if visible_seams or frost_blotchy or translucent_green:
-        frost_viol_p = min(neural_p, max(0.03, 0.45 * dome_in_snow))
+    # Both snow and icicles cleared: compute calibrated cleared posterior (honest uncertainty when heavy frost present)
+    thin_frost_frac = float(feats.get("thin_frost_frac", 0.0))
+    if use_phase2_judge:
+        frost_viol_p = float(np.clip(neural_p, 0.01, 0.48))
+        reason = (
+            "Просматриваются фальцевые рёбра и покрытие кровли (допустимый слой < 5 см по ЖНМ-2005/04)."
+            if (visible_seams or frost_blotchy or translucent_green)
+            else "Поверхность кровли и свесы очищены от опасных скоплений снега и сосулек."
+        )
+    elif visible_seams or frost_blotchy or translucent_green:
+        frost_viol_p = float(np.clip(min(neural_p, max(0.05, 0.40 * dome_in_snow)), 0.03, 0.45))
         reason = "Просматриваются фальцевые рёбра и покрытие кровли (допустимый слой < 5 см по ЖНМ-2005/04)."
-    elif feats["snow_frac"] == 0.0:
-        frost_viol_p = min(neural_p, 0.02)
+    elif feats["snow_frac"] == 0.0 and thin_frost_frac < 0.15:
+        frost_viol_p = float(np.clip(min(neural_p, 0.04), 0.01, 0.12))
         reason = "Поверхность кровли и свесы полностью очищены от снега и сосулек."
     else:
-        frost_viol_p = min(neural_p, max(0.05, 0.55 * feats["snow_frac"]))
+        # Avoid 98% overconfident clear when substantial white cover sits in frost_prob
+        ambiguity_floor = min(0.38, 0.06 + 0.30 * thin_frost_frac + 0.25 * feats["snow_frac"])
+        frost_viol_p = float(np.clip(max(ambiguity_floor, min(neural_p, 0.46)), 0.04, 0.46))
         reason = "Незначительный остаточный иней — опасных скоплений у свесов и сосулек нет."
 
-    clear_conf = float(np.clip(1.0 - frost_viol_p, 0.60, 0.999))
+    clear_conf = float(np.clip(1.0 - frost_viol_p, 0.54, 0.99))
     return {
         "code": "cleared",
         "title": clear_title,
@@ -461,7 +547,7 @@ def decide_moscow_code_verdict(
         "is_violation": False,
         "roof_cleared": True,
         "is_ood": False,
-        "needs_review": bool(review_reasons),
-        "review_reasons": review_reasons,
+        "needs_review": False if cfg.strict_binary else bool(review_reasons),
+        "review_reasons": [] if cfg.strict_binary else review_reasons,
         "diag": diag,
     }

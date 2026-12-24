@@ -162,6 +162,76 @@ def build_4class_moscow_pseudo_mask(
     return mask, roof_mask, stats
 
 
+def build_4class_multiteacher_mask(
+    rgb_np: np.ndarray,
+    roof_prob_hw: np.ndarray,
+    snow_teacher_prob_hw: np.ndarray,
+    tier_4: int,
+    bucket: str = "elevated_oblique",
+    seam_visible: bool = False,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Build 4-class CORN distillation targets from a fused roof verifier + high-recall binary snow teacher.
+
+    Unlike `build_4class_moscow_pseudo_mask` (which restricted `class 3` to bright low-gradient domes and
+    dropped overcast/drifted thick snow), this distills:
+      - `class 0 (bg)` from `roof_prob <= 0.15` (incorporating Depth Anything V2 + ground-veto roof support),
+      - `class 1 (bare_roof)` from confident roof pixels with `snow_teacher <= 0.25`,
+      - `class 2 (thin_frost)` from snowy roof pixels on verified `tier_4 == 1` or Nyquist-confirmed `seam_visible` roofs,
+      - `class 3 (heavy_snow)` from confident `snow_teacher >= 0.55` pixels on `tier_4 == 3` roofs (preserving
+        shadowed, drifted, overcast, and worker-occluded thick snowpacks!).
+    """
+    h, w = rgb_np.shape[:2]
+    ov_mask, _, _ = detect_overlay_mask(rgb_np)
+    valid = ~ov_mask
+
+    p_roof = np.clip(roof_prob_hw.astype(np.float32), 0.0, 1.0)
+    p_snow = np.clip(snow_teacher_prob_hw.astype(np.float32), 0.0, 1.0)
+
+    mask = np.full((h, w), IGNORE_INDEX, dtype=np.uint8)
+    mask[valid & (p_roof <= 0.15)] = 0
+
+    roof_mask = valid & (p_roof >= 0.55)
+    roof_frac = float(roof_mask.sum()) / max(int(valid.sum()), 1)
+
+    if tier_4 == 0 and roof_mask.any():
+        mask[valid & (p_roof >= 0.62) & (p_snow <= 0.45)] = 1
+    elif (tier_4 == 1 or seam_visible) and roof_mask.any():
+        frost_px = roof_mask & (p_snow >= 0.45)
+        bare_px = roof_mask & (p_snow <= 0.22)
+        mask[bare_px] = 1
+        mask[frost_px] = 2
+    elif tier_4 == 3 and roof_mask.any():
+        heavy_px = roof_mask & (p_snow >= 0.55)
+        bare_px = roof_mask & (p_snow <= 0.20)
+        # Clean tiny 1-2px speckles while keeping full thick snowpacks intact
+        heavy_u8 = (
+            cv2.morphologyEx(
+                heavy_px.astype(np.uint8),
+                cv2.MORPH_OPEN,
+                np.ones((3, 3), np.uint8),
+            )
+            > 0
+        )
+        mask[bare_px] = 1
+        mask[heavy_u8] = 3
+        if bucket == "on_roof":
+            hsv = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2HSV)
+            ppe = valid & (hsv[..., 0] <= 28) & (hsv[..., 1] >= 105) & (hsv[..., 2] >= 95)
+            if int(ppe.sum()) >= 24:
+                mask[ppe] = 0
+
+    mask[ov_mask] = IGNORE_INDEX
+    stats = {
+        "roof_frac": round(roof_frac, 4),
+        "bg_frac": round(float((mask == 0).mean()), 4),
+        "bare_frac": round(float((mask == 1).mean()), 4),
+        "frost_frac": round(float((mask == 2).mean()), 4),
+        "heavy_frac": round(float((mask == 3).mean()), 4),
+        "ignore_frac": round(float((mask == IGNORE_INDEX).mean()), 4),
+    }
+    return mask, roof_mask, stats
+
+
 def discover_dropin_folders(
     hard_neg_frost_dir: Path | None,
     cvat_hand_masks_dir: Path | None,

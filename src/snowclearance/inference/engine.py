@@ -25,6 +25,12 @@ from .icicle_detector import (
     detect_icicles,
     filter_callouts_to_target_building,
 )
+from .roof_verifier import (
+    DepthAnythingV2Runner,
+    FusedRoofVerifier,
+    TokenGroundFilter,
+    refine_4class_probs_with_roof_and_ground,
+)
 from .stacked_judge import Calibrator, Phase1StackedJudge, decide_moscow_code_verdict
 
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -98,8 +104,11 @@ def _seg_to_probs_and_frost(
     seg: np.ndarray,
     w: int,
     h: int,
-) -> tuple[np.ndarray, np.ndarray | None, bool]:
-    """Convert 3-class logits OR 4-class CORN probs `(C, Hs, Ws)` -> `(probs_3hw, frost_prob_hw, is_4class)`."""
+    fused_roof_prob: np.ndarray | None = None,
+    ground_prob: np.ndarray | None = None,
+    ground_veto_thresh: float = 0.85,
+) -> tuple[np.ndarray, np.ndarray | None, bool, float]:
+    """Convert 3-class logits OR 4-class CORN probs `(C, Hs, Ws)` -> `(probs_3hw, frost_prob_hw, is_4class, removed_frac)`."""
     if seg.shape[0] == 4:
         # ExportableDPTCORNWrapper emits normalized 4-class probabilities `[p_bg, p_bare, p_frost, p_heavy]`
         s_min, s_max = float(seg.min()), float(seg.max())
@@ -108,20 +117,30 @@ def _seg_to_probs_and_frost(
             probs_4s = np.clip(seg, 0.0, 1.0).astype(np.float32)
         else:
             probs_4s = softmax(seg, axis=0).astype(np.float32)
+
+        removed_frac = 0.0
+        if fused_roof_prob is not None or ground_prob is not None:
+            probs_4s, removed_frac = refine_4class_probs_with_roof_and_ground(
+                probs_4s,
+                fused_roof_prob=fused_roof_prob,
+                ground_prob=ground_prob,
+                ground_veto_thresh=ground_veto_thresh,
+            )
+
         p_bg = cv2.resize(probs_4s[0], (w, h), interpolation=cv2.INTER_LINEAR)
         p_bare = cv2.resize(probs_4s[1], (w, h), interpolation=cv2.INTER_LINEAR)
         p_frost = cv2.resize(probs_4s[2], (w, h), interpolation=cv2.INTER_LINEAR)
         p_heavy = cv2.resize(probs_4s[3], (w, h), interpolation=cv2.INTER_LINEAR)
         # Collapse legal bare + legal <5cm frost into `p_clean_eff` so downstream roof/snow metrics grade heavy snow
         probs_3 = np.stack([p_bg, np.clip(p_bare + p_frost, 0.0, 1.0), p_heavy], axis=0)
-        return probs_3, p_frost, True
+        return probs_3, p_frost, True, removed_frac
 
     probs_s = softmax(seg, axis=0).astype(np.float32)
     probs_3 = np.stack(
         [cv2.resize(probs_s[c], (w, h), interpolation=cv2.INTER_LINEAR) for c in range(3)],
         axis=0,
     )
-    return probs_3, None, False
+    return probs_3, None, False, 0.0
 
 
 def load_rgb_bytes(raw_bytes: bytes, max_long_edge: int = 1280) -> Image.Image:
@@ -165,6 +184,40 @@ class RoofCheckEngine:
             if self.cfg.icicle_model_xml and Path(self.cfg.icicle_model_xml).is_file()
             else None
         )
+        self.depth_runner: DepthAnythingV2Runner | None = None
+        self.roof_verifier: FusedRoofVerifier | None = None
+        self.ground_filter: TokenGroundFilter | None = None
+        if infer_request is None:
+            if (
+                self.cfg.enable_roof_verifier
+                and self.cfg.depth_model_path
+                and Path(self.cfg.depth_model_path).is_file()
+                and self.cfg.roof_verifier_interior_npz
+                and Path(self.cfg.roof_verifier_interior_npz).is_file()
+                and self.cfg.roof_verifier_edge_npz
+                and Path(self.cfg.roof_verifier_edge_npz).is_file()
+                and self.cfg.roof_verifier_fusion_npy
+                and Path(self.cfg.roof_verifier_fusion_npy).is_file()
+            ):
+                self.depth_runner = DepthAnythingV2Runner(
+                    Path(self.cfg.depth_model_path),
+                    threads=min(self.cfg.threads, 3),
+                )
+                self.roof_verifier = FusedRoofVerifier(
+                    interior_npz=Path(self.cfg.roof_verifier_interior_npz),
+                    edge_npz=Path(self.cfg.roof_verifier_edge_npz),
+                    fusion_npy=Path(self.cfg.roof_verifier_fusion_npy),
+                    depth_runner=self.depth_runner,
+                )
+            if (
+                self.cfg.enable_ground_veto
+                and self.cfg.ground_veto_xml
+                and Path(self.cfg.ground_veto_xml).is_file()
+            ):
+                self.ground_filter = TokenGroundFilter(
+                    Path(self.cfg.ground_veto_xml),
+                    threads=min(self.cfg.threads, 2),
+                )
 
         if infer_request is not None:
             self.req = infer_request
@@ -352,7 +405,43 @@ class RoofCheckEngine:
         seg, gate, cls_emb, patch_tokens, eave_logits, roof_type_logit = self._run_model(inp)
         infer_ms = (time.perf_counter() - t_inf) * 1000.0
 
-        probs, frost_prob, is_4class_corn = _seg_to_probs_and_frost(seg, w, h)
+        t_depth = time.perf_counter()
+        depth_map = None
+        fused_roof_prob = None
+        ground_prob = None
+        if seg.shape[0] == 4 and patch_tokens is not None:
+            if self.roof_verifier is not None and self.depth_runner is not None:
+                depth_map = self.depth_runner.predict(im)
+                rgb_392 = np.asarray(im.resize((392, 392), Image.Resampling.BILINEAR))
+                s_min, s_max = float(seg.min()), float(seg.max())
+                s_sum = float(seg.sum(axis=0).mean())
+                seg_probs_raw = (
+                    np.clip(seg, 0.0, 1.0).astype(np.float32)
+                    if (s_min >= -1e-3 and s_max <= 1.0 + 1e-3 and abs(s_sum - 1.0) < 0.05)
+                    else softmax(seg, axis=0).astype(np.float32)
+                )
+                fused_roof_prob = self.roof_verifier.predict_roof_prob(
+                    rgb_392=rgb_392,
+                    depth_map=depth_map,
+                    seg_probs_4c=seg_probs_raw,
+                    patch_tokens=patch_tokens,
+                )
+            if self.ground_filter is not None:
+                ground_prob = self.ground_filter.predict_ground_prob(
+                    patch_tokens=patch_tokens,
+                    depth_map=depth_map,
+                    out_wh=(392, 392),
+                )
+        roof_verify_ms = (time.perf_counter() - t_depth) * 1000.0
+
+        probs, frost_prob, is_4class_corn, ground_veto_removed_frac = _seg_to_probs_and_frost(
+            seg,
+            w,
+            h,
+            fused_roof_prob=fused_roof_prob,
+            ground_prob=ground_prob,
+            ground_veto_thresh=self.cfg.ground_veto_thresh,
+        )
         eave_prob = (
             cv2.resize(_sigmoid_np(eave_logits.astype(np.float32)), (w, h), interpolation=cv2.INTER_LINEAR)
             if eave_logits is not None
@@ -408,6 +497,7 @@ class RoofCheckEngine:
             eave_prob=eave_prob,
             callout_boxes=roi_res["inspector_callout_boxes_xyxy"],
         )
+        feats["roof_verifier_active"] = fused_roof_prob is not None
         tbox = feats.get("target_building_box_xyxy")
         target_callouts = filter_callouts_to_target_building(
             roi_res["inspector_callout_boxes_xyxy"],
@@ -436,10 +526,14 @@ class RoofCheckEngine:
             icicle_det_name = "coupled_callout_and_eave_comb_v3"
         geom_seam_ms = (time.perf_counter() - t_geo) * 1000.0
 
-        # Legacy Phase 1 stacked judge & Beta calibration were fit on v6 518x518;
-        # skip both on v8 4-class CORN models until Phase 2 calibration is fitted.
-        active_judge = None if is_4class_corn else self.stacked_judge
-        active_beta_cal = self.calibrator if use_cls_guard else Calibrator(None, default_override_pct=self.cfg.roof_area_gate_override_pct)
+        # Activate stacked judge on Phase 2 CORN models whenever a Phase 2 judge JSON is loaded
+        judge_is_phase2 = bool(getattr(self.stacked_judge, "is_phase2_corn", False))
+        active_judge = self.stacked_judge if ((not is_4class_corn) or judge_is_phase2) else None
+        active_beta_cal = (
+            self.calibrator
+            if use_cls_guard
+            else Calibrator(None, default_override_pct=self.cfg.roof_area_gate_override_pct)
+        )
 
         dec = decide_moscow_code_verdict(
             vp=vp,
@@ -468,6 +562,9 @@ class RoofCheckEngine:
             "model_version": self.cfg.model_version,
             "model_backend": self.backend,
             "is_4class_corn": is_4class_corn,
+            "roof_verifier_active": fused_roof_prob is not None,
+            "ground_veto_active": ground_prob is not None,
+            "ground_veto_removed_pct": round(ground_veto_removed_frac * 100.0, 4),
             "input_size": self.runtime_input_size,
             "model_sha256": self.model_sha256[:16],
             "bundle_verified": self.bundle_verified,
@@ -536,6 +633,7 @@ class RoofCheckEngine:
             "image_size_wh": [w, h],
             "timing_ms": {
                 "inference_ms": round(infer_ms, 1),
+                "roof_verify_ms": round(roof_verify_ms, 1),
                 "geom_seam_ms": round(geom_seam_ms, 1),
                 "total_ms": round(total_ms, 1),
             },
