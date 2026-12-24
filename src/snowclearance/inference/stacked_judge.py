@@ -268,7 +268,22 @@ def decide_moscow_code_verdict(
             "diag": {**stack_diag, "fails": ["cls_ood"]},
         }
 
-    if vp == "junk_ood" and gate_conf >= 0.50 and not in_domain_roof and not has_roi:
+    # Track 05 Safeguard: Depth-verified dense matte eave / balcony-visor overhang (0.8%-1.8% frame area)
+    # Prevents side-view narrow eaves & balcony visors with solid matte snowpacks from being dropped as low_roof_area/junk_ood.
+    depth_verified_eave_overhang = (
+        bool(feats.get("roof_verifier_active", False))
+        and feats["roof_frac"] >= 0.008
+        and feats["snow_frac"] >= 0.22
+        and feats["largest_blob_fill"] >= 0.18
+        and float(feats.get("matte_dome_in_snow", 0.0)) >= 0.65
+        and (feats["snow_frac"] + float(feats.get("thin_frost_frac", 0.0))) >= 0.34
+        and (
+            vp in ("elevated_oblique", "cctv_overlook")
+            or (vp == "junk_ood" and feats["roof_frac"] >= 0.012 and feats["snow_frac"] >= 0.45)
+        )
+    )
+
+    if vp == "junk_ood" and gate_conf >= 0.50 and not in_domain_roof and not has_roi and not depth_verified_eave_overhang:
         if has_icicles:
             return {
                 "code": "violation_icicle",
@@ -300,7 +315,7 @@ def decide_moscow_code_verdict(
         }
 
     eff_min_roof = 0.003 if has_roi else cfg.min_roof_frac
-    if feats["roof_frac"] < eff_min_roof:
+    if feats["roof_frac"] < eff_min_roof and not depth_verified_eave_overhang:
         if has_icicles:
             return {
                 "code": "violation_icicle",
@@ -345,13 +360,16 @@ def decide_moscow_code_verdict(
 
     # Unmarked tiny-component guard (blocks <4.5% foreground camera-bracket snow caps like MMC_hd_TSAO_102_0).
     # When the depth-aware fused roof verifier is active on an elevated/CCTV scene and confirms a dense
-    # matte snowpack on a distant roof (>=2.5% frame), keep it rather than treating it as a bracket cap.
+    # matte snowpack on a distant roof or narrow visor overhang, keep it rather than treating it as a bracket cap.
     depth_verified_distant_roof = (
-        bool(feats.get("roof_verifier_active", False))
-        and vp in ("elevated_oblique", "cctv_overlook")
-        and feats["roof_frac"] >= 0.025
-        and feats["largest_blob_fill"] >= 0.20
-        and float(feats.get("matte_dome_in_snow", 0.0)) >= 0.75
+        depth_verified_eave_overhang
+        or (
+            bool(feats.get("roof_verifier_active", False))
+            and vp in ("elevated_oblique", "cctv_overlook")
+            and feats["roof_frac"] >= 0.025
+            and feats["largest_blob_fill"] >= 0.20
+            and float(feats.get("matte_dome_in_snow", 0.0)) >= 0.75
+        )
     )
     unmarked_tiny_occlusion = (
         not has_roi

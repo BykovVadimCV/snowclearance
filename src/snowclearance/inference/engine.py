@@ -163,8 +163,20 @@ class RoofCheckEngine:
         )
         self.stacked_judge = Phase1StackedJudge(self.cfg.stacked_judge_json)
         self.camera_rois: dict[str, list[list[float]]] = {}
+        self.camera_bare_luma: dict[str, float] = {}
         if self.cfg.camera_rois_json and self.cfg.camera_rois_json.is_file():
-            self.camera_rois = json.loads(self.cfg.camera_rois_json.read_text(encoding="utf-8"))
+            raw_cams = json.loads(self.cfg.camera_rois_json.read_text(encoding="utf-8"))
+            if isinstance(raw_cams, dict):
+                for cam_k, cam_v in raw_cams.items():
+                    if isinstance(cam_v, list):
+                        self.camera_rois[str(cam_k)] = cam_v
+                    elif isinstance(cam_v, dict):
+                        poly = cam_v.get("polygon")
+                        if isinstance(poly, list) and len(poly) >= 3:
+                            self.camera_rois[str(cam_k)] = poly
+                        luma_ref = cam_v.get("bare_roof_luma_p50")
+                        if luma_ref is not None:
+                            self.camera_bare_luma[str(cam_k)] = float(luma_ref)
 
         self.requests_served = 0
         self.last_request_ts = time.time()
@@ -189,9 +201,17 @@ class RoofCheckEngine:
         self.ground_filter: TokenGroundFilter | None = None
         if infer_request is None:
             if (
-                self.cfg.enable_roof_verifier
+                (self.cfg.enable_roof_verifier or self.cfg.enable_ground_veto)
                 and self.cfg.depth_model_path
                 and Path(self.cfg.depth_model_path).is_file()
+            ):
+                self.depth_runner = DepthAnythingV2Runner(
+                    Path(self.cfg.depth_model_path),
+                    threads=min(self.cfg.threads, 3),
+                )
+            if (
+                self.cfg.enable_roof_verifier
+                and self.depth_runner is not None
                 and self.cfg.roof_verifier_interior_npz
                 and Path(self.cfg.roof_verifier_interior_npz).is_file()
                 and self.cfg.roof_verifier_edge_npz
@@ -199,10 +219,6 @@ class RoofCheckEngine:
                 and self.cfg.roof_verifier_fusion_npy
                 and Path(self.cfg.roof_verifier_fusion_npy).is_file()
             ):
-                self.depth_runner = DepthAnythingV2Runner(
-                    Path(self.cfg.depth_model_path),
-                    threads=min(self.cfg.threads, 3),
-                )
                 self.roof_verifier = FusedRoofVerifier(
                     interior_npz=Path(self.cfg.roof_verifier_interior_npz),
                     edge_npz=Path(self.cfg.roof_verifier_edge_npz),
@@ -423,7 +439,9 @@ class RoofCheckEngine:
             ground_needs_depth = bool(
                 apply_ground_veto and getattr(self.ground_filter, "feature_dim", 1152) in (776, 1160)
             )
-            if self.depth_runner is not None and (self.roof_verifier is not None or ground_needs_depth):
+            if self.depth_runner is not None and (
+                self.roof_verifier is not None or ground_needs_depth or seg.shape[0] == 4
+            ):
                 depth_map = self.depth_runner.predict(im)
             if self.roof_verifier is not None and depth_map is not None:
                 rgb_392 = np.asarray(im.resize((392, 392), Image.Resampling.BILINEAR))
@@ -487,6 +505,7 @@ class RoofCheckEngine:
             soft_eave_frac=self.cfg.soft_eave_frac,
             top_bar_h=top_bar_h,
             ov_mask=ov_mask,
+            allow_arrow_hints=(vp != "on_roof"),
         )
 
         t_geo = time.perf_counter()
@@ -503,12 +522,23 @@ class RoofCheckEngine:
             frost_prob=frost_prob,
             eave_prob=eave_prob,
             callout_boxes=roi_res["inspector_callout_boxes_xyxy"],
+            depth_map=depth_map,
         )
         feats["roof_verifier_active"] = fused_roof_prob is not None
+        temporal_luma_delta: float | None = None
+        if camera_id and camera_id in self.camera_bare_luma and feats["roof_mask"].any():
+            gray_cur = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+            cur_p50 = float(np.median(gray_cur[feats["roof_mask"]]))
+            temporal_luma_delta = round(cur_p50 - self.camera_bare_luma[camera_id], 2)
+        feats["temporal_luma_delta"] = temporal_luma_delta
+
         tbox = feats.get("target_building_box_xyxy")
+        # Track 04: on narrow-eave / street-facade icicle photos (<2.5% visible roof), the tiny roof
+        # fragment cannot reliably bound the facade icicle callout; preserve inspector circles/arrows.
+        eff_tbox = tbox if feats["roof_frac"] >= 0.025 else None
         target_callouts = filter_callouts_to_target_building(
             roi_res["inspector_callout_boxes_xyxy"],
-            tbox,
+            eff_tbox,
             img_shape=(rgb.shape[0], rgb.shape[1]),
         )
         if self.icicle_detector_net is not None:
@@ -517,7 +547,7 @@ class RoofCheckEngine:
                 roof=feats["roof_mask"],
                 excluded=ov_mask | roi_res["ink_rim_mask"],
                 callouts=target_callouts,
-                target_building_box=tbox,
+                target_building_box=eff_tbox,
                 viewpoint=vp,
             )
             icicle_det_name = "neural_eave_seg_280x560_v1"
@@ -528,7 +558,7 @@ class RoofCheckEngine:
                 excluded=ov_mask | roi_res["ink_rim_mask"],
                 callouts=target_callouts,
                 viewpoint=vp,
-                target_building_box=tbox,
+                target_building_box=eff_tbox,
             )
             icicle_det_name = "coupled_callout_and_eave_comb_v3"
         geom_seam_ms = (time.perf_counter() - t_geo) * 1000.0
@@ -633,6 +663,12 @@ class RoofCheckEngine:
                 "radon_hp": feats["seam_radon_hp"],
                 "lsd_seam_count": feats["lsd_seam_count"],
                 "lsd_seam_norm_len": feats["lsd_seam_norm_len"],
+            },
+            "depth_diagnostics": {
+                "target_roof_depth_med": feats.get("target_roof_depth_med"),
+                "eave_depth_drop": feats.get("eave_depth_drop"),
+                "depth_isolated_bg_roofs": feats.get("depth_isolated_bg_roofs", 0),
+                "temporal_luma_delta": temporal_luma_delta,
             },
             "judge_diagnostics": dec["diag"],
             "bg_purity": round(feats["bg_purity"], 4),

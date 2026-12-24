@@ -271,3 +271,177 @@ def test_strict_binary_icicle_precedence_and_phase2_judge(tmp_path: Path):
     )
     assert v_rescue["code"] == "violation_snow"
     assert v_rescue["diag"]["phase2_judge_active"] is True
+
+
+def test_red_arrow_and_circle_icicle_callout_detection():
+    import cv2
+    from snowclearance.geometry.roi_router import resolve_roi_and_callouts
+
+    # 1) Compact red circle around an icicle on a facade (no FPN roof)
+    img_circle = np.full((480, 640, 3), 140, dtype=np.uint8)
+    cv2.circle(img_circle, (320, 180), 42, (235, 25, 25), thickness=4)
+    fpn_empty = np.zeros((480, 640), dtype=bool)
+    res_c = resolve_roi_and_callouts(
+        rgb=img_circle,
+        fpn_roof_mask=fpn_empty,
+        explicit_polygon=None,
+        camera_roi_polygon=None,
+        use_auto_roi=True,
+        roof_type="hard",
+        input_size=392,
+        soft_eave_frac=0.18,
+    )
+    assert len(res_c["inspector_callout_boxes_xyxy"]) >= 1
+    assert res_c["roi_source"] == "full_frame_fpn_callouts_ignored"
+
+    # 2) Isolated red pointer arrow aimed at a facade icicle
+    img_arrow = np.full((480, 640, 3), 135, dtype=np.uint8)
+    cv2.arrowedLine(img_arrow, (220, 260), (310, 175), (240, 20, 20), thickness=6, tipLength=0.35)
+    res_a = resolve_roi_and_callouts(
+        rgb=img_arrow,
+        fpn_roof_mask=fpn_empty,
+        explicit_polygon=None,
+        camera_roi_polygon=None,
+        use_auto_roi=True,
+        roof_type="hard",
+        input_size=392,
+        soft_eave_frac=0.18,
+    )
+    assert len(res_a["inspector_callout_boxes_xyxy"]) >= 1
+
+
+def test_depth_plane_target_roof_isolation_and_eave_drop():
+    from snowclearance.geometry.eave_features import extract_roof_and_eave_features
+
+    h, w = 240, 320
+    rgb = np.full((h, w, 3), 110, dtype=np.uint8)
+    probs = np.zeros((3, h, w), dtype=np.float32)
+    probs[0] = 0.96
+    probs[1] = 0.02
+    probs[2] = 0.02
+
+    # Foreground left roof (clean) at depth=0.85 vs distant right roof (snowy) at depth=0.20
+    # Both have identical area (~9% frame) so depth prior determines foreground target & isolates bg roof
+    probs[0, 60:140, 30:120] = 0.04
+    probs[1, 60:140, 30:120] = 0.92
+    probs[2, 60:140, 30:120] = 0.04
+
+    probs[0, 60:140, 195:285] = 0.04
+    probs[1, 60:140, 195:285] = 0.10
+    probs[2, 60:140, 195:285] = 0.86
+    rgb[60:140, 195:285] = 235
+
+    depth = np.full((h, w), 0.30, dtype=np.float32)
+    depth[60:140, 30:120] = 0.85
+    depth[60:140, 195:285] = 0.20
+
+    feats = extract_roof_and_eave_features(
+        rgb=rgb,
+        probs=probs,
+        ov_mask=np.zeros((h, w), dtype=bool),
+        roi_mask=None,
+        ink_rim_mask=None,
+        vp="elevated_oblique",
+        patch_tokens=None,
+        has_callouts=False,
+        cfg=Config(),
+        depth_map=depth,
+    )
+    # Foreground left roof wins, distant right snowy roof is isolated in background depth plane
+    assert feats["depth_isolated_bg_roofs"] >= 1
+    assert feats["ambiguous_multi_roof"] is False
+    assert feats["target_roof_depth_med"] is not None and feats["target_roof_depth_med"] > 0.75
+    assert feats["eave_depth_drop"] is not None and feats["eave_depth_drop"] > 0.35
+    assert feats["snow_frac"] < 0.05
+
+
+def test_depth_verified_eave_overhang_rescue():
+    cfg = Config(strict_binary=True)
+    cal = Calibrator(None)
+    base_feats = {
+        "roof_area_pct": 1.25,
+        "roof_frac": 0.0125,
+        "raw_score": 0.65,
+        "has_roi": False,
+        "has_callouts": False,
+        "roof_verifier_active": True,
+        "largest_blob_fill": 0.42,
+        "largest_blob_frame_frac": 0.005,
+        "bridged_panel_fill": 0.45,
+        "eave_matte_fill": 0.35,
+        "matte_dome_on_roof": 0.40,
+        "matte_dome_in_snow": 0.85,
+        "dark_or_edge_break": 0.10,
+        "snow_grad_med": 3.0,
+        "roof_scale_px": 70.0,
+        "seam_observable": False,
+        "seam_algn_blk": 0.0,
+        "seam_r_global": 0.0,
+        "seam_radon_hp": 0.0,
+        "seam_fft_dir": 0.0,
+        "blob_median_green_excess": 0.0,
+        "snow_frac": 0.45,
+        "thin_frost_frac": 0.05,
+        "small_frags": 1,
+        "blob_dominance": 0.90,
+        "clean_gap_in_hull": 0.05,
+        "granulometry_05": 0.30,
+        "mask_cleanliness_score": 0.95,
+        "eave_edge_contact": 0.60,
+    }
+    v_snow = decide_moscow_code_verdict(
+        vp="elevated_oblique",
+        gate_conf=0.90,
+        cls_sim=None,
+        cls_thresh=None,
+        override_roof_pct=5.0,
+        feats=base_feats,
+        beta_cal=cal,
+        stacked_judge=None,
+        icicle_boxes=[],
+        roof_type="hard",
+        cfg=cfg,
+    )
+    assert v_snow["code"] == "violation_snow"
+    assert v_snow["is_violation"] is True
+
+    # Same small roof area without dense matte snow must remain cleared
+    bare_feats = {**base_feats, "snow_frac": 0.04, "largest_blob_fill": 0.03, "matte_dome_in_snow": 0.10}
+    v_bare = decide_moscow_code_verdict(
+        vp="elevated_oblique",
+        gate_conf=0.90,
+        cls_sim=None,
+        cls_thresh=None,
+        override_roof_pct=5.0,
+        feats=bare_feats,
+        beta_cal=cal,
+        stacked_judge=None,
+        icicle_boxes=[],
+        roof_type="hard",
+        cfg=cfg,
+    )
+    assert v_bare["code"] == "cleared"
+
+
+def test_extended_camera_rois_bare_luma_anchor(tmp_path: Path):
+    from snowclearance.inference.engine import RoofCheckEngine
+
+    cam_file = tmp_path / "camera_rois.json"
+    cam_file.write_text(
+        json.dumps(
+            {
+                "cam_legacy": [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]],
+                "cam_anchor": {
+                    "polygon": [[0.15, 0.15], [0.85, 0.15], [0.85, 0.85], [0.15, 0.85]],
+                    "bare_roof_luma_p50": 72.5,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    eng = RoofCheckEngine(Config(camera_rois_json=cam_file), infer_request=object())
+    assert "cam_legacy" in eng.camera_rois and len(eng.camera_rois["cam_legacy"]) == 4
+    assert "cam_anchor" in eng.camera_rois and len(eng.camera_rois["cam_anchor"]) == 4
+    assert eng.camera_bare_luma["cam_anchor"] == 72.5
+    assert "cam_legacy" not in eng.camera_bare_luma
+

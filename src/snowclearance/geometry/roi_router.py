@@ -84,6 +84,147 @@ def _bridge_viewport_border_contacts(closed_u8: np.ndarray, active_box: tuple[in
     return out
 
 
+def _detect_red_arrow_hint_boxes(
+    red_arrow_ink: np.ndarray,
+    existing_boxes: list[list[int]],
+    h: int,
+    w: int,
+) -> list[list[int]]:
+    """Detect isolated pure-red inspector pointer arrows (asymmetric arrowheads) and emit icicle boxes at their tips."""
+    img_area = float(max(h * w, 1))
+    rem = red_arrow_ink.astype(np.uint8).copy()
+    for x1, y1, x2, y2 in existing_boxes:
+        rem[max(0, y1 - 4) : min(h, y2 + 4), max(0, x1 - 4) : min(w, x2 + 4)] = 0
+    if int(rem.sum()) < 35:
+        return []
+
+    # Strip solid painted surfaces (brick walls, roofs, signs) thicker than a drawn stroke
+    thick_core = cv2.erode(rem, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+    if thick_core.any():
+        rem = rem & (1 - cv2.dilate(thick_core, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))))
+    if int(rem.sum()) < 35:
+        return []
+
+    conn = cv2.morphologyEx(rem, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    n, lbls, stats, _ = cv2.connectedComponentsWithStats(conn)
+    hints: list[list[int]] = []
+    for cid in range(1, n):
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        if area < 35 or area > int(0.012 * img_area):
+            continue
+        bw = int(stats[cid, cv2.CC_STAT_WIDTH])
+        bh = int(stats[cid, cv2.CC_STAT_HEIGHT])
+        span = float(np.hypot(bw, bh))
+        if span < 26.0 or span > 0.35 * float(max(h, w)):
+            continue
+        comp = lbls == cid
+        ys, xs = np.nonzero(comp)
+        if len(xs) < 25:
+            continue
+        pts = np.stack([xs.astype(np.float32), ys.astype(np.float32)], axis=1)
+        pts_c = pts - pts.mean(axis=0, keepdims=True)
+        cov = (pts_c.T @ pts_c) / float(len(pts))
+        eigvals = np.linalg.eigvalsh(cov)
+        major = float(np.sqrt(max(eigvals[-1], 1e-6)))
+        minor = float(np.sqrt(max(eigvals[0], 1e-6)))
+        if (major / minor) < 2.2:
+            continue
+        _, _, vt = np.linalg.svd(pts_c, full_matrices=False)
+        axis = vt[0]
+        perp_axis = vt[1]
+        proj = pts_c @ axis
+        perp = pts_c @ perp_axis
+        p_min, p_max = float(proj.min()), float(proj.max())
+        cut = 0.28 * (p_max - p_min)
+        m_lo = proj <= p_min + cut
+        m_hi = proj >= p_max - cut
+        n_lo = int(m_lo.sum())
+        n_hi = int(m_hi.sum())
+        if n_lo < 5 or n_hi < 5:
+            continue
+        mass_asym = float(max(n_lo, n_hi)) / float(max(min(n_lo, n_hi), 1))
+        w_lo = float(np.ptp(perp[m_lo]))
+        w_hi = float(np.ptp(perp[m_hi]))
+        width_asym = float(max(w_lo, w_hi)) / float(max(min(w_lo, w_hi), 1.0))
+        # A real arrow has both wider arrowhead spread and higher pixel mass at its tip vs tail
+        if mass_asym < 1.30 or width_asym < 1.80:
+            continue
+        if w_lo >= w_hi:
+            tip_idx = int(np.argmin(proj))
+            dir_v = -axis
+        else:
+            tip_idx = int(np.argmax(proj))
+            dir_v = axis
+        tx, ty = float(pts[tip_idx, 0]), float(pts[tip_idx, 1])
+        cx = int(round(tx + dir_v[0] * max(16.0, 0.35 * span)))
+        cy = int(round(ty + dir_v[1] * max(12.0, 0.25 * span)))
+        half_w = max(18, min(int(0.08 * w), int(round(0.45 * span))))
+        half_h = max(32, min(int(0.18 * h), int(round(0.95 * span))))
+        bx1, by1 = max(0, cx - half_w), max(0, cy - half_h)
+        bx2, by2 = min(w, cx + half_w), min(h, cy + half_h)
+        if (bx2 - bx1) >= 16 and (by2 - by1) >= 24:
+            hints.append([bx1, by1, bx2, by2])
+    return hints
+
+
+def _classify_candidates_and_hints(
+    candidates: list[dict],
+    red_arrow_ink: np.ndarray,
+    h: int,
+    w: int,
+) -> tuple[list[list[int]], list[tuple[float, dict]]]:
+    callout_boxes: list[list[int]] = []
+    roof_roi_cands: list[tuple[float, dict]] = []
+
+    for c in candidates:
+        is_axis_box = (c["rect_ratio"] >= 0.85) and (c["axis_dev"] <= 4.5)
+        bw = int(c["bbox"][2] - c["bbox"][0])
+        bh = int(c["bbox"][3] - c["bbox"][1])
+        is_vertical_sliver = (c["aspect"] <= 1.05) and (c["area_frac"] <= 0.075) and (bw <= int(0.24 * w)) and (bh <= int(0.50 * h))
+        is_compact_callout = (c["aspect"] <= 1.25) and (c["area_frac"] <= 0.025) and (bw <= int(0.18 * w))
+        circularity = (4.0 * float(np.pi) * float(c["poly_area"])) / max(float(c["perim"]) ** 2, 1.0)
+        is_compact_circle_callout = (
+            c["cname"] == "red"
+            and (0.60 <= circularity <= 1.15)
+            and (0.55 <= c["aspect"] <= 1.65)
+            and (0.002 <= c["area_frac"] <= 0.045)
+            and (bw <= int(0.22 * w))
+            and (bh <= int(0.32 * h))
+            and (c["roof_overlap"] < 0.25)
+        )
+        captures_roof = (
+            (c["roof_overlap"] >= 0.16 and c["roof_frame_frac"] >= 0.008)
+            or (c["roof_frame_frac"] >= 0.022)
+            or (c["roof_capture_frac"] >= 0.25 and c["roof_frame_frac"] >= 0.006)
+        )
+        looks_like_roof_box = captures_roof and (c["roof_overlap"] >= 0.42) and (c["aspect"] > 0.85)
+
+        is_callout = (
+            (is_axis_box and (is_vertical_sliver or is_compact_callout))
+            or is_compact_circle_callout
+        ) and (not looks_like_roof_box)
+
+        if is_callout:
+            callout_boxes.append(c["bbox"])
+            continue
+
+        valid_customer_roi = (
+            c["area_frac"] >= 0.013
+            and (0.25 <= c["aspect"] <= 7.5)
+            and (captures_roof or (not is_axis_box and c["is_hole"] and c["area_frac"] >= 0.013 and c["roof_in_roi"] >= 50))
+        )
+        if valid_customer_roi:
+            poly_bonus = 1.30 if not is_axis_box else 0.90
+            hole_bonus = 1.15 if c["is_hole"] else 1.0
+            score = (c["roof_in_roi"] + 0.25 * c["poly_area"]) * c["perim_cov"] * poly_bonus * hole_bonus
+            roof_roi_cands.append((score, c))
+
+    if not roof_roi_cands:
+        arrow_hints = _detect_red_arrow_hint_boxes(red_arrow_ink, callout_boxes, h, w)
+        callout_boxes = _dedup_boxes(callout_boxes + arrow_hints)
+    return callout_boxes, roof_roi_cands
+
+
 def resolve_roi_and_callouts(
     rgb: np.ndarray,
     fpn_roof_mask: np.ndarray,
@@ -95,6 +236,7 @@ def resolve_roi_and_callouts(
     soft_eave_frac: float,
     top_bar_h: int = 0,
     ov_mask: np.ndarray | None = None,
+    allow_arrow_hints: bool = True,
 ) -> dict:
     h, w = rgb.shape[:2]
     img_area = float(h * w)
@@ -251,46 +393,13 @@ def resolve_roi_and_callouts(
                 "roof_capture_frac": roof_capture_frac,
             })
 
-    # Tier 3: Inspector Callouts are strictly small, vertical/near-vertical axis-aligned UI rectangles
-    # (drainpipes, hanging icicles). Wide horizontal or roof-filled rectangles are customer target-roof ROIs.
-    callout_boxes: list[list[int]] = []
-    roof_roi_cands: list[tuple[float, dict]] = []
-
-    for c in candidates:
-        is_axis_box = (c["rect_ratio"] >= 0.85) and (c["axis_dev"] <= 4.5)
-        bw = int(c["bbox"][2] - c["bbox"][0])
-        bh = int(c["bbox"][3] - c["bbox"][1])
-        is_vertical_sliver = (c["aspect"] <= 1.05) and (c["area_frac"] <= 0.075) and (bw <= int(0.24 * w)) and (bh <= int(0.50 * h))
-        is_compact_callout = (c["aspect"] <= 1.25) and (c["area_frac"] <= 0.025) and (bw <= int(0.18 * w))
-        captures_roof = (
-            (c["roof_overlap"] >= 0.16 and c["roof_frame_frac"] >= 0.008)
-            or (c["roof_frame_frac"] >= 0.022)
-            or (c["roof_capture_frac"] >= 0.25 and c["roof_frame_frac"] >= 0.006)
-        )
-        looks_like_roof_box = captures_roof and (c["roof_overlap"] >= 0.42) and (c["aspect"] > 0.85)
-
-        # Inspector callout rules: strictly small + vertical, never wide horizontal roof boxes
-        is_callout = is_axis_box and (is_vertical_sliver or is_compact_callout) and (not looks_like_roof_box)
-
-        if is_callout:
-            callout_boxes.append(c["bbox"])
-            continue
-
-        # Customer target-roof outline:
-        #   - Freehand/polygonal outlines (`not is_axis_box`) are accepted with `area_frac >= 0.013` & any credible roof
-        #   - Horizontal or larger axis-aligned target roof boxes (`180da0aa` etc.) are accepted when capturing roof
-        valid_customer_roi = (
-            c["area_frac"] >= 0.013
-            and (0.25 <= c["aspect"] <= 7.5)
-            and (captures_roof or (not is_axis_box and c["is_hole"] and c["area_frac"] >= 0.013 and c["roof_in_roi"] >= 50))
-        )
-        if valid_customer_roi:
-            poly_bonus = 1.30 if not is_axis_box else 0.90
-            hole_bonus = 1.15 if c["is_hole"] else 1.0
-            score = (c["roof_in_roi"] + 0.25 * c["poly_area"]) * c["perim_cov"] * poly_bonus * hole_bonus
-            roof_roi_cands.append((score, c))
-
-    callout_boxes = _dedup_boxes(callout_boxes)
+    # Tier 3: Inspector Callouts (axis-aligned vertical boxes, compact red circles, and pure-red pointer arrows)
+    red_arrow_ink = (
+        ((R >= 165) & ((R - np.maximum(G, B)) >= 75) & ((G - B) <= 18) & ((B - G) <= 28) & zone)
+        if allow_arrow_hints
+        else np.zeros((h, w), dtype=bool)
+    )
+    callout_boxes, roof_roi_cands = _classify_candidates_and_hints(candidates, red_arrow_ink, h, w)
 
     if not roof_roi_cands:
         return {

@@ -476,9 +476,15 @@ def extract_roof_and_eave_features(
     frost_prob: np.ndarray | None = None,
     eave_prob: np.ndarray | None = None,
     callout_boxes: list[list[int]] | None = None,
+    depth_map: np.ndarray | None = None,
 ) -> dict:
     h, w = rgb.shape[:2]
     frame_px = float(h * w)
+    depth_hw = (
+        cv2.resize(depth_map.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+        if depth_map is not None
+        else None
+    )
     p_bg, p_clean, p_snow = probs[0], probs[1], probs[2]
     pred = np.argmax(probs, axis=0)
 
@@ -544,10 +550,11 @@ def extract_roof_and_eave_features(
         > 0
     ) & roof_raw
 
-    # Multi-component roof evaluation with central-lower target roof spatial prior
+    # Multi-component roof evaluation with central-lower target roof spatial & depth-plane prior
     kept_roof_mask = roof_raw
     candidate_count = int(roof_raw.any())
     ambiguous_multi_roof = False
+    depth_isolated_bg_roofs = 0
 
     if not has_roi and candidate_count:
         # Gently bridge 5px dark ridge/walkway splits belonging to the same roof before component labeling
@@ -633,7 +640,14 @@ def extract_roof_and_eave_features(
                 comp, callout_boxes=callout_boxes, has_central_competitor=has_central_competitor
             )
             roof_conf = 1.0 - float(p_bg[comp].mean())
-            rec["target_rank"] = float(c_px) * roof_conf * spatial_mult
+            comp_depth_med = float(np.median(depth_hw[comp])) if depth_hw is not None else None
+            rec["depth_med"] = comp_depth_med
+            if comp_depth_med is not None and vp != "on_roof":
+                # Higher normalized inverse depth = closer foreground target building
+                depth_mult = float(np.clip(0.75 + 0.50 * comp_depth_med, 0.75, 1.25))
+            else:
+                depth_mult = 1.0
+            rec["target_rank"] = float(c_px) * roof_conf * spatial_mult * depth_mult
             rec["building_box"] = b_box
             comp_records.append(rec)
 
@@ -641,8 +655,28 @@ def extract_roof_and_eave_features(
         if comp_records:
             comp_records.sort(key=lambda r: r["target_rank"], reverse=True)
             primary = comp_records[0]
-            # Check multi-roof conflict among major independent buildings (>= 5.5% frame area each)
-            major = [r for r in comp_records if r["roof_px"] >= 0.055 * frame_px]
+            # Exclude distant background roofs separated in inverse-depth plane from multi-roof conflict
+            if depth_hw is not None and vp != "on_roof" and primary.get("depth_med") is not None:
+                p_depth = float(primary["depth_med"])
+                depth_isolated_bg_roofs = sum(
+                    1
+                    for r in comp_records[1:]
+                    if r.get("depth_med") is not None and float(r["depth_med"]) < p_depth - 0.18
+                )
+                major = [
+                    r
+                    for r in comp_records
+                    if r["roof_px"] >= 0.055 * frame_px
+                    and (
+                        r["cid"] == primary["cid"]
+                        or r.get("depth_med") is None
+                        or float(r["depth_med"]) >= p_depth - 0.18
+                    )
+                ]
+            else:
+                major = [r for r in comp_records if r["roof_px"] >= 0.055 * frame_px]
+
+            # Check multi-roof conflict among major independent buildings in the same depth plane
             if len(major) >= 2 and primary["roof_px"] < 2.4 * major[1]["roof_px"]:
                 has_heavy_snow = any(
                     r["per_roof_fill"] >= 0.25 and r["matte_dome_in_snow"] >= 0.30 for r in major
@@ -747,10 +781,33 @@ def extract_roof_and_eave_features(
     else:
         neural_eave_snow_fill = 0.0
 
+    target_roof_depth_med: float | None = None
+    eave_depth_drop: float | None = None
+    if depth_hw is not None and kept_roof_mask.any():
+        target_roof_depth_med = round(float(np.median(depth_hw[kept_roof_mask])), 4)
+        dy0 = max(8, int(round(0.018 * h)))
+        dy1 = max(dy0 + 16, int(round(0.075 * h)))
+        col_has = kept_roof_mask.any(axis=0)
+        if col_has.any():
+            y_bot = h - 1 - np.argmax(kept_roof_mask[::-1, :], axis=0)
+            yy = np.arange(h, dtype=np.int32)[:, None]
+            below_band = (
+                col_has[None, :]
+                & (yy >= (y_bot[None, :] + dy0))
+                & (yy <= (y_bot[None, :] + dy1))
+                & (~kept_roof_mask)
+                & (~excl)
+            )
+            if int(below_band.sum()) >= 24:
+                eave_depth_drop = round(target_roof_depth_med - float(np.median(depth_hw[below_band])), 4)
+
     return {
         "has_roi": has_roi,
         "has_callouts": has_callouts,
         "ambiguous_multi_roof": ambiguous_multi_roof,
+        "depth_isolated_bg_roofs": depth_isolated_bg_roofs,
+        "target_roof_depth_med": target_roof_depth_med,
+        "eave_depth_drop": eave_depth_drop,
         "roof_frac": roof_frac,
         "roof_area_pct": round(roof_frac * 100.0, 2),
         "roof_scale_px": best["roof_scale_px"],
