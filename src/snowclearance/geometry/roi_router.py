@@ -181,6 +181,12 @@ def _classify_candidates_and_hints(
         bw = int(c["bbox"][2] - c["bbox"][0])
         bh = int(c["bbox"][3] - c["bbox"][1])
         is_vertical_sliver = (c["aspect"] <= 1.05) and (c["area_frac"] <= 0.075) and (bw <= int(0.24 * w)) and (bh <= int(0.50 * h))
+        is_tall_facade_callout = (
+            c["cname"] == "red"
+            and (c["aspect"] <= 0.78)
+            and (c["area_frac"] <= 0.35)
+            and (c["roof_overlap"] < 0.42)
+        )
         is_compact_callout = (c["aspect"] <= 1.25) and (c["area_frac"] <= 0.025) and (bw <= int(0.18 * w))
         circularity = (4.0 * float(np.pi) * float(c["poly_area"])) / max(float(c["perim"]) ** 2, 1.0)
         is_compact_circle_callout = (
@@ -192,6 +198,14 @@ def _classify_candidates_and_hints(
             and (bh <= int(0.32 * h))
             and (c["roof_overlap"] < 0.25)
         )
+        is_large_red_oval_callout = (
+            c["cname"] == "red"
+            and (0.78 <= circularity <= 1.15)
+            and (c["rect_ratio"] < 0.85)
+            and (0.50 <= c["aspect"] <= 1.65)
+            and (0.045 < c["area_frac"] <= 0.28)
+            and (c["roof_overlap"] < 0.40)
+        )
         captures_roof = (
             (c["roof_overlap"] >= 0.16 and c["roof_frame_frac"] >= 0.008)
             or (c["roof_frame_frac"] >= 0.022)
@@ -200,8 +214,9 @@ def _classify_candidates_and_hints(
         looks_like_roof_box = captures_roof and (c["roof_overlap"] >= 0.42) and (c["aspect"] > 0.85)
 
         is_callout = (
-            (is_axis_box and (is_vertical_sliver or is_compact_callout))
+            (is_axis_box and (is_vertical_sliver or is_compact_callout or is_tall_facade_callout))
             or is_compact_circle_callout
+            or is_large_red_oval_callout
         ) and (not looks_like_roof_box)
 
         if is_callout:

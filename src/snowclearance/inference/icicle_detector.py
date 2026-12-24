@@ -40,6 +40,9 @@ def is_small_vertical_icicle_box(
         return False
     area_frac = float(bw * bh) / float(img_h * img_w)
     aspect = float(bw) / float(max(bh, 1))
+    # Close-up tall vertical facade/icicle callouts (e.g., 2m hanging icicles in a vertical red box/oval)
+    if aspect <= 0.78 and area_frac <= 0.35 and bw <= int(0.48 * img_w) and bh <= int(0.72 * img_h):
+        return True
     if area_frac > max_area_frac:
         return False
     if bw > int(0.24 * img_w) or bh > int(0.50 * img_h):
@@ -370,6 +373,10 @@ class NeuralEaveIcicleDetector:
         """Run neural eave-crop icicle segmentation coupled to the target building envelope."""
         h, w = rgb.shape[:2]
         filtered_calls = filter_callouts_to_target_building(callouts, target_building_box)
+        roof_frac = float(roof.mean()) if roof.size else 0.0
+        # Close-up on_roof worker photos look across flat/standing-seam roof sheets, not underneath facade eaves.
+        if viewpoint == "on_roof" and roof_frac >= 0.15 and not filtered_calls:
+            return [], False
         strip = extract_target_eave_strip_box(h, w, roof, target_building_box, filtered_calls, viewpoint)
         if strip is None:
             return [], False

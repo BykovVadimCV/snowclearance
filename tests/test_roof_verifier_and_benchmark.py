@@ -309,6 +309,38 @@ def test_red_arrow_and_circle_icicle_callout_detection():
     )
     assert len(res_a["inspector_callout_boxes_xyxy"]) >= 1
 
+    # 3) Large red oval encircling cornice icicles (~18% frame area, low roof overlap)
+    img_oval = np.full((392, 392, 3), 145, dtype=np.uint8)
+    cv2.ellipse(img_oval, (240, 200), (105, 88), 0, 0, 360, (235, 20, 20), thickness=4)
+    res_o = resolve_roi_and_callouts(
+        rgb=img_oval,
+        fpn_roof_mask=np.zeros((392, 392), dtype=bool),
+        explicit_polygon=None,
+        camera_roi_polygon=None,
+        use_auto_roi=True,
+        roof_type="hard",
+        input_size=392,
+        soft_eave_frac=0.18,
+    )
+    assert len(res_o["inspector_callout_boxes_xyxy"]) >= 1
+    assert res_o["roi_source"] == "full_frame_fpn_callouts_ignored"
+
+    # 4) Tall vertical red box around close-up hanging icicles (~25% frame area, low roof overlap)
+    img_tall = np.full((392, 392, 3), 140, dtype=np.uint8)
+    cv2.rectangle(img_tall, (185, 45), (350, 305), (235, 20, 20), thickness=4)
+    res_t = resolve_roi_and_callouts(
+        rgb=img_tall,
+        fpn_roof_mask=np.zeros((392, 392), dtype=bool),
+        explicit_polygon=None,
+        camera_roi_polygon=None,
+        use_auto_roi=True,
+        roof_type="hard",
+        input_size=392,
+        soft_eave_frac=0.18,
+    )
+    assert len(res_t["inspector_callout_boxes_xyxy"]) >= 1
+    assert res_t["roi_source"] == "full_frame_fpn_callouts_ignored"
+
 
 def test_depth_plane_target_roof_isolation_and_eave_drop():
     from snowclearance.geometry.eave_features import extract_roof_and_eave_features

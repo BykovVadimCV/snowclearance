@@ -579,7 +579,16 @@ def export_eave_icicle_openvino(
 
     present_types = {op.get_type_name() for op in ov_model.get_ops()}
     keep_fp32_types = [t for t in SELECTIVE_INT8_FP32_OPS if t in present_types]
-    ignored_scope = nncf.IgnoredScope(types=keep_fp32_types) if keep_fp32_types else None
+    head_op_names = [
+        op.get_friendly_name()
+        for op in ov_model.get_ops()
+        if any(tok in op.get_friendly_name().lower() for tok in ("seg_head", "presence", "pres_head"))
+    ]
+    ignored_scope = (
+        nncf.IgnoredScope(types=keep_fp32_types, names=head_op_names)
+        if (keep_fp32_types or head_op_names)
+        else None
+    )
 
     cal_ds = nncf.Dataset(calib_crops, lambda x: x)
     mt = getattr(nncf.ModelType, "TRANSFORMER", getattr(nncf.ModelType, "Transformer", None))
