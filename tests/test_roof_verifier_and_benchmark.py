@@ -677,7 +677,7 @@ def test_track07_fused_roof_verifier_trainer_and_notebook(tmp_path: Path):
     z_edg = eval_verifier_logits_on_pixels(tok, dense, w_edg, b_edg, ys, xs)
     y_val = np.array([1, 1, 1, 0, 0, 0], dtype=np.int32)
     fus = fit_constrained_fusion_weights(z_v82, z_int, z_edg, y_val)
-    assert fus.shape == (4,) and np.all(fus[:3] > 0.0)
+    assert fus.shape == (4,) and float(fus[0]) >= 0.35 - 1e-6 and np.all(fus[1:3] > 0.0)
 
     info = save_fused_roof_verifier_bundle(tmp_path, w_int, b_int, w_edg, b_edg, fus)
     verifier = FusedRoofVerifier(Path(info["interior_npz"]), Path(info["edge_npz"]), Path(info["fusion_npy"]))

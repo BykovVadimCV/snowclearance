@@ -290,6 +290,7 @@ def fit_constrained_fusion_weights(
     sample_weight: np.ndarray | None = None,
     c_reg: float = 0.50,
     min_weight: float = 0.05,
+    min_v82_weight: float = 0.35,
 ) -> np.ndarray:
     """Fit non-negative fusion weights `[w_v82, w_int, w_edge, bias]` on held-out validation logits."""
     Z = np.stack(
@@ -313,8 +314,9 @@ def fit_constrained_fusion_weights(
     except ImportError:
         w, b = _fit_l2_logreg_numpy(Z, yf, sw, c_reg=c_reg, balanced=False)
 
-    if np.any(w < min_weight):
-        w = np.maximum(w, min_weight)
+    w_floors = np.array([min_v82_weight, min_weight, min_weight], dtype=np.float64)
+    if np.any(w < w_floors):
+        w = np.maximum(w, w_floors)
         # Re-calibrate scalar bias via Newton-Raphson with fixed positive weights
         lin = Z @ w
         for _ in range(25):
