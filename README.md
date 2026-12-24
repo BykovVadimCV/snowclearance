@@ -32,12 +32,13 @@ python evaluate_benchmark.py path/to/benchmark.zip --out-dir benchmark_eval_out
 
 ## Parallel Colab GPU Retraining Notebooks
 
-Four independent, resumable Colab GPU notebooks live in `notebooks/` and can run **in parallel** in separate Colab tabs (writing to separate Drive output folders and strictly dHash-excluding `benchmark.zip`):
+Five independent, resumable Colab GPU notebooks live in `notebooks/` and can run **in parallel** in separate Colab tabs (writing to separate Drive output folders and strictly dHash-excluding `benchmark.zip`):
 
 1. `notebooks/RoofCheck_Retrain_01_Ground_Parking_Veto.ipynb` — Trains the upgraded `776-D` depth-aware ground/parking-lot veto MLP (`ground_token_veto.{xml,bin}`) + refreshed `roof_verifier_edge.npz`.
-2. `notebooks/RoofCheck_Retrain_02_Snow_Frost_CORN_Distill.ipynb` — Multi-teacher 4-class CORN distillation (`v9`) combining the `616×616` binary snow teacher + `v8.2` union + fused roof verifier + Nyquist-gated seam visibility -> `snowclearance_v9_corn392.{xml,bin}`.
-3. `notebooks/RoofCheck_Retrain_03_Phase2_Stacked_Judge_And_Calibration.ipynb` — Fits out-of-fold `configs/phase2_stacked_judge.json` (`768-D` ROI DINOv2 tokens + 23 geometry/seam features) + balanced Beta calibration.
-4. `notebooks/RoofCheck_Retrain_04_Icicle_Eave_SegNet.ipynb` — Trains `EaveIcicleSegNet (280×560)` directly on the pre-mined `3,945` eave crops (`icicle_eave_v2_small_vert/icicle_eave_manifest.jsonl`) with Focal BCE + Dice + presence + EMA and exports `icicle_eave_v1_int8.{xml,bin}`.
+2. `notebooks/RoofCheck_Retrain_02_Snow_Frost_CORN_Distill.ipynb` — Frost-balanced multi-teacher 4-class CORN distillation (`v9_v3`) combining `unified_vlm_triage`, balanced `client_synth_v2` (`2,499` frames), `616×616` binary snow teacher + `v8.2` KL teacher anchor, and stratified head-protected INT8 export -> `snowclearance_v9_corn392.{xml,bin}`.
+3. `notebooks/RoofCheck_Retrain_03_Phase2_Stacked_Judge_And_Calibration.ipynb` — Fits out-of-fold `configs/phase2_stacked_judge.json` (`768-D` ROI DINOv2 tokens + 23 geometry/seam features) + balanced Beta calibration (auto-targeting `v9_v3` when available).
+4. `notebooks/RoofCheck_Retrain_04_Icicle_Eave_SegNet.ipynb` — Trains `EaveIcicleSegNet (280×560)` directly on the pre-mined `3,945` eave crops (`icicle_eave_v2_small_vert/icicle_eave_manifest.jsonl`) with precision-balanced sampling and head-protected INT8 export -> `icicle_eave_v1_int8.{xml,bin}`.
+5. `notebooks/RoofCheck_Retrain_06_HighRes_Crop_And_Balanced_Judge.ipynb` — Trains a balanced `3,500+`-frame (`unified_vlm_triage` + `client_synth_v2`) out-of-fold Phase-2 stacked judge (`phase2_stacked_judge_v3.json`) targeting `on_roof` residual frost and distant small roofs.
 
 Run the production FastAPI service directly or pinned to 4 physical P-cores via Docker:
 

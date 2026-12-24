@@ -477,3 +477,118 @@ def test_extended_camera_rois_bare_luma_anchor(tmp_path: Path):
     assert eng.camera_bare_luma["cam_anchor"] == 72.5
     assert "cam_legacy" not in eng.camera_bare_luma
 
+
+def test_track02_v3_frost_preservation_and_cleared_ribs_remap():
+    from snowclearance.training.synthesizer import remap_legacy_v2_mask_to_4class
+
+    # 1) tier_4=1 recovers bright neutral frost even when binary snow teacher is weak (0.15)
+    rgb = np.full((64, 64, 3), 50, dtype=np.uint8)
+    rgb[12:52, 12:52] = 215  # bright neutral frost on roof
+    roof_p = np.zeros((64, 64), dtype=np.float32)
+    roof_p[10:54, 10:54] = 0.90
+    weak_snow_p = np.full((64, 64), 0.15, dtype=np.float32)
+    m_frost, _, st = build_4class_multiteacher_mask(rgb, roof_p, weak_snow_p, tier_4=1)
+    assert st["frost_frac"] > 0.25 and st["heavy_frac"] == 0.0
+
+    # 2) tier_4=2 preserves confident v8.2 frost without poisoning class 3
+    v82_4c = np.zeros((4, 64, 64), dtype=np.float32)
+    v82_4c[0] = 0.05
+    v82_4c[2] = 0.70
+    v82_4c[3] = 0.05
+    m_t2, _, st2 = build_4class_multiteacher_mask(rgb, roof_p, weak_snow_p, tier_4=2, v82_probs_4c_hw=v82_4c)
+    assert st2["frost_frac"] > 0.30 and st2["heavy_frac"] == 0.0
+
+    # 3) client_synth_v2 cleared_ribs_visible maps bright neutral ribs to class 2 frost
+    old_m = np.full((64, 64), 255, dtype=np.uint8)
+    old_m[10:54, 10:54] = 0
+    m_cs = remap_legacy_v2_mask_to_4class(old_m, rgb, regime="cleared_ribs_visible")
+    assert int((m_cs == 2).sum()) > 500
+    assert int((m_cs == 3).sum()) == 0
+
+
+def test_phase2_on_roof_frost_veto(tmp_path: Path):
+    jp = tmp_path / "phase2_veto_judge.json"
+    jp.write_text(
+        json.dumps(
+            {
+                "schema": "roofcheck_phase2_stacked_judge_v2",
+                "is_phase2_corn": True,
+                "decision_threshold": 0.50,
+                "tabular_feature_names": ["mean_snow_prob"],
+                "uses_roi_tokens": False,
+                "tab_scaler_mean": [0.0],
+                "tab_scaler_scale": [1.0],
+                "stack_logreg_coef": [5.0],
+                "stack_logreg_intercept": -2.5,
+            }
+        ),
+        encoding="utf-8",
+    )
+    judge = Phase1StackedJudge(jp)
+    cfg = Config(strict_binary=True)
+    cal = Calibrator(None)
+    feats = {
+        "roof_area_pct": 62.0,
+        "roof_frac": 0.62,
+        "raw_score": 0.55,
+        "has_roi": False,
+        "has_callouts": False,
+        "largest_blob_fill": 0.25,
+        "largest_blob_frame_frac": 0.15,
+        "bridged_panel_fill": 0.30,
+        "eave_matte_fill": 0.22,
+        "matte_dome_on_roof": 0.25,
+        "matte_dome_in_snow": 0.80,
+        "dark_or_edge_break": 0.10,
+        "snow_grad_med": 3.5,
+        "roof_scale_px": 250.0,
+        "seam_observable": False,
+        "seam_algn_blk": 0.0,
+        "seam_r_global": 0.0,
+        "seam_radon_hp": 0.0,
+        "seam_fft_dir": 0.0,
+        "blob_median_green_excess": 0.0,
+        "snow_frac": 0.28,
+        "thin_frost_frac": 0.55,
+        "small_frags": 2,
+        "blob_dominance": 0.80,
+        "clean_gap_in_hull": 0.10,
+        "granulometry_05": 0.25,
+        "mask_cleanliness_score": 0.90,
+        "eave_edge_contact": 0.50,
+        "tabular_features": {"mean_snow_prob": 0.10},  # stacked_p ~ 0.12 -> veto!
+    }
+    v_veto = decide_moscow_code_verdict(
+        vp="on_roof",
+        gate_conf=0.95,
+        cls_sim=None,
+        cls_thresh=None,
+        override_roof_pct=5.0,
+        feats=feats,
+        beta_cal=cal,
+        stacked_judge=judge,
+        icicle_boxes=[],
+        roof_type="hard",
+        cfg=cfg,
+    )
+    assert v_veto["code"] == "cleared"
+    assert "on_roof_phase2_frost_veto" in v_veto["diag"]["fails"]
+
+    # High stacked_p (mean_snow_prob=0.90 -> stacked_p ~ 0.88) stays violation_snow
+    feats_pos = {**feats, "tabular_features": {"mean_snow_prob": 0.90}}
+    v_pos = decide_moscow_code_verdict(
+        vp="on_roof",
+        gate_conf=0.95,
+        cls_sim=None,
+        cls_thresh=None,
+        override_roof_pct=5.0,
+        feats=feats_pos,
+        beta_cal=cal,
+        stacked_judge=judge,
+        icicle_boxes=[],
+        roof_type="hard",
+        cfg=cfg,
+    )
+    assert v_pos["code"] == "violation_snow"
+
+

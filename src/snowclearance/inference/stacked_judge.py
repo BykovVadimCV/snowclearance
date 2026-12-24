@@ -475,6 +475,22 @@ def decide_moscow_code_verdict(
     ):
         fails = []
 
+    # Symmetrical Phase-2 token-judge frost veto on close-up on_roof cleared roofs:
+    # when the out-of-fold 768-D DINOv2 + geometry judge confidently predicts cleared (< 0.38) on a
+    # large close-up roof dominated by residual frost (snow < 40%, frost >= 22%), clear the false alarm.
+    if (
+        use_phase2_judge
+        and stacked_p is not None
+        and not fails
+        and not has_icicles
+        and vp == "on_roof"
+        and feats["roof_frac"] >= 0.40
+        and float(feats.get("thin_frost_frac", 0.0)) >= 0.22
+        and feats["snow_frac"] < 0.40
+        and stacked_p < 0.38
+    ):
+        fails.append("on_roof_phase2_frost_veto")
+
     diag = {
         **stack_diag,
         "mask_cleanliness_score": feats["mask_cleanliness_score"],

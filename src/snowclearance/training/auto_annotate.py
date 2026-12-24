@@ -169,16 +169,19 @@ def build_4class_multiteacher_mask(
     tier_4: int,
     bucket: str = "elevated_oblique",
     seam_visible: bool = False,
+    v82_probs_4c_hw: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """Build 4-class CORN distillation targets from a fused roof verifier + high-recall binary snow teacher.
 
-    Unlike `build_4class_moscow_pseudo_mask` (which restricted `class 3` to bright low-gradient domes and
-    dropped overcast/drifted thick snow), this distills:
+    Distills:
       - `class 0 (bg)` from `roof_prob <= 0.15` (incorporating Depth Anything V2 + ground-veto roof support),
-      - `class 1 (bare_roof)` from confident roof pixels with `snow_teacher <= 0.25`,
-      - `class 2 (thin_frost)` from snowy roof pixels on verified `tier_4 == 1` or Nyquist-confirmed `seam_visible` roofs,
-      - `class 3 (heavy_snow)` from confident `snow_teacher >= 0.55` pixels on `tier_4 == 3` roofs (preserving
-        shadowed, drifted, overcast, and worker-occluded thick snowpacks!).
+      - `class 1 (bare_roof)` from confident roof pixels with low snow & low luminance (never forcing white
+        `v8.2` frost pixels into class 1),
+      - `class 2 (thin_frost)` from snowy or bright neutral roof pixels on verified `tier_4 == 1` or
+        Nyquist-confirmed `seam_visible` roofs (plus confident `v8.2` frost on `tier_4 == 2`),
+      - `class 3 (heavy_snow)` from confident `snow_teacher >= 0.52` pixels on verified `tier_4 == 3` roofs
+        (preserving shadowed, drifted, overcast, and worker-occluded thick snowpacks while keeping
+        high-gradient standing-seam ribs in class 2 / ignore).
     """
     h, w = rgb_np.shape[:2]
     ov_mask, _, _ = detect_overlay_mask(rgb_np)
@@ -187,6 +190,19 @@ def build_4class_multiteacher_mask(
     p_roof = np.clip(roof_prob_hw.astype(np.float32), 0.0, 1.0)
     p_snow = np.clip(snow_teacher_prob_hw.astype(np.float32), 0.0, 1.0)
 
+    gray = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    scene_p95 = float(np.percentile(gray[valid] if valid.any() else gray, 95))
+    rel_lum = gray / max(scene_p95, 1.0)
+    gmag = np.hypot(
+        cv2.Scharr(gray, cv2.CV_32F, 1, 0) / 16.0,
+        cv2.Scharr(gray, cv2.CV_32F, 0, 1) / 16.0,
+    )
+    hsv = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2HSV)
+
+    v82_bare = v82_probs_4c_hw[1] if v82_probs_4c_hw is not None else None
+    v82_frost = v82_probs_4c_hw[2] if v82_probs_4c_hw is not None else None
+    v82_heavy = v82_probs_4c_hw[3] if v82_probs_4c_hw is not None else None
+
     mask = np.full((h, w), IGNORE_INDEX, dtype=np.uint8)
     mask[valid & (p_roof <= 0.15)] = 0
 
@@ -194,16 +210,33 @@ def build_4class_multiteacher_mask(
     roof_frac = float(roof_mask.sum()) / max(int(valid.sum()), 1)
 
     if tier_4 == 0 and roof_mask.any():
-        mask[valid & (p_roof >= 0.62) & (p_snow <= 0.45)] = 1
+        bare_px = valid & (p_roof >= 0.62) & (p_snow <= 0.40)
+        if v82_frost is not None and v82_heavy is not None:
+            # Never overwrite strong v8.2 frost pixels with class 1 bare_roof on noisy bare anchors
+            bare_px &= ~((v82_frost >= 0.55) & (v82_heavy <= 0.15))
+        mask[bare_px] = 1
     elif (tier_4 == 1 or seam_visible) and roof_mask.any():
-        frost_px = roof_mask & (p_snow >= 0.45)
-        bare_px = roof_mask & (p_snow <= 0.22)
+        # Recover full class-2 frost pixels (combining snow teacher, v8.2 frost, and bright neutral frost optics)
+        frost_opt = (rel_lum >= 0.68) & (hsv[..., 1] <= 52)
+        frost_px = roof_mask & ((p_snow >= 0.25) | frost_opt)
+        if v82_frost is not None:
+            frost_px |= roof_mask & (v82_frost >= 0.30)
+        bare_px = roof_mask & (~frost_px) & (p_snow <= 0.20) & (rel_lum < 0.64)
         mask[bare_px] = 1
         mask[frost_px] = 2
+    elif tier_4 == 2 and roof_mask.any():
+        # Borderline / mixed roofs: preserve confident bare & frost pixels without poisoning class 3 heavy
+        if v82_bare is not None and v82_frost is not None:
+            mask[roof_mask & (v82_bare >= 0.65) & (p_snow <= 0.22)] = 1
+            mask[roof_mask & (v82_frost >= 0.45) & (v82_heavy <= 0.20)] = 2
+        else:
+            mask[roof_mask & (p_snow <= 0.18) & (rel_lum < 0.62)] = 1
     elif tier_4 == 3 and roof_mask.any():
-        heavy_px = roof_mask & (p_snow >= 0.55)
-        bare_px = roof_mask & (p_snow <= 0.20)
-        # Clean tiny 1-2px speckles while keeping full thick snowpacks intact
+        heavy_px = roof_mask & (p_snow >= 0.52)
+        # Keep crisp high-gradient standing-seam ribs in class 2 frost rather than polluting class 3 heavy
+        ribbed_frost = roof_mask & (p_snow >= 0.35) & (p_snow < 0.72) & (gmag >= 13.0)
+        heavy_px &= ~ribbed_frost
+        bare_px = roof_mask & (p_snow <= 0.20) & (~ribbed_frost)
         heavy_u8 = (
             cv2.morphologyEx(
                 heavy_px.astype(np.uint8),
@@ -213,9 +246,9 @@ def build_4class_multiteacher_mask(
             > 0
         )
         mask[bare_px] = 1
+        mask[ribbed_frost] = 2
         mask[heavy_u8] = 3
         if bucket == "on_roof":
-            hsv = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2HSV)
             ppe = valid & (hsv[..., 0] <= 28) & (hsv[..., 1] >= 105) & (hsv[..., 2] >= 95)
             if int(ppe.sum()) >= 24:
                 mask[ppe] = 0

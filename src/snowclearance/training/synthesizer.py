@@ -284,9 +284,18 @@ def remap_legacy_v2_mask_to_4class(
 
     new_mask = np.zeros((h, w), dtype=np.uint8)
     new_mask[old_mask == 0] = 1  # bare_roof
-    # Thin frost regimes map to class 2; heavy/eave regimes map to class 3
-    snow_cls = 2 if ("frost" in regime or "thin" in regime or "light" in regime) else 3
+    # Thin frost / cleared_ribs_visible regimes map frosty pixels to class 2; heavy/eave regimes map to class 3
+    is_frost_regime = any(tok in regime for tok in ("frost", "thin", "light", "cleared_ribs"))
+    snow_cls = 2 if is_frost_regime else 3
     new_mask[old_mask == 1] = snow_cls
+    if "cleared_ribs" in regime and (old_mask == 0).any():
+        gray = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        valid = ~ov_mask
+        p95 = float(np.percentile(gray[valid] if valid.any() else gray, 95))
+        rel_lum = gray / max(p95, 1.0)
+        sat = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2HSV)[..., 1]
+        frost_ribs = (old_mask == 0) & (rel_lum >= 0.68) & (sat <= 52)
+        new_mask[frost_ribs] = 2
     new_mask[(old_mask == IGNORE_INDEX) & (filled_roof | border_band)] = IGNORE_INDEX
     new_mask[ov_mask] = IGNORE_INDEX
     return new_mask
