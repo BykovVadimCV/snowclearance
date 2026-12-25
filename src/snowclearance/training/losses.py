@@ -157,3 +157,101 @@ def roof_ordinal_mil_loss(
     if not losses:
         return corn_logits.sum() * 0.0
     return torch.stack(losses).mean()
+
+
+def logit_adjusted_asym_focal_corn_loss(
+    corn_logits: torch.Tensor,
+    target: torch.Tensor,
+    eave_band: torch.Tensor | None = None,
+    eave_boost: float = 2.5,
+    rank_weights: tuple[float, float, float] = (1.0, 1.35, 1.25),
+    z2_log_prior_ratio: float = 1.015,
+    z2_tau: float = 0.65,
+    z2_gamma_pos: float = 1.5,
+    z2_gamma_neg: float = 0.5,
+) -> torch.Tensor:
+    """CORN ordinal loss with Logit-Adjusted + Positive-Focused Asymmetric Focal Rank 2 (`S2`).
+
+    - Ranks 0 and 1 (`y >= 1`, `y >= 2 | y >= 1`) use exact eave-weighted CORN BCE so roof
+      localization (`p0`) and bare-vs-snow separation (`p1`) remain unchanged.
+    - Rank 2 (`y >= 3 | y >= 2`, heavy snow vs. legal <5 cm frost) applies:
+        1) Logit adjustment `z2_tilde = z2 - tau * ln(rho_2)` (Menon et al., 2021) to undo
+           sampler-induced prior suppression of heavy snow inside `S2`.
+        2) Positive-focused Asymmetric Focal weighting (`gamma_pos=1.5` on hard missed heavy snow,
+           gentle `gamma_neg=0.5` on legal frost, `m=0`) to mine deeply shadowed matte overcast
+           snow without extinguishing borderline frost gradients.
+    """
+    valid = target != IGNORE_INDEX
+    if not valid.any():
+        return corn_logits.sum() * 0.0
+
+    pix_w = torch.ones_like(target, dtype=torch.float32)
+    if eave_band is not None and eave_boost > 1.0:
+        pix_w = pix_w + (eave_boost - 1.0) * (eave_band > 0.5).float()
+
+    losses = []
+    for k in range(3):
+        cond_mask = valid & (target >= k)
+        if not cond_mask.any():
+            continue
+        t_bin = (target[cond_mask] >= (k + 1)).float()
+        logits_k = corn_logits[:, k][cond_mask].float()
+        w_k = pix_w[cond_mask]
+        if k < 2:
+            bce = F.binary_cross_entropy_with_logits(logits_k, t_bin, reduction="none")
+            losses.append(rank_weights[k] * (bce * w_k).sum() / w_k.sum().clamp(min=1.0))
+        else:
+            z2_tilde = logits_k - float(z2_tau) * float(z2_log_prior_ratio)
+            bce = F.binary_cross_entropy_with_logits(z2_tilde, t_bin, reduction="none")
+            if z2_gamma_pos > 0.0 or z2_gamma_neg > 0.0:
+                p_tilde = torch.sigmoid(z2_tilde)
+                pt = torch.where(t_bin > 0.5, p_tilde, 1.0 - p_tilde)
+                gamma = torch.where(
+                    t_bin > 0.5,
+                    torch.full_like(pt, float(z2_gamma_pos)),
+                    torch.full_like(pt, float(z2_gamma_neg)),
+                )
+                focal_w = (1.0 - pt).clamp(min=0.0).pow(gamma)
+                bce = focal_w * bce
+            losses.append(rank_weights[2] * (bce * w_k).sum() / w_k.sum().clamp(min=1.0))
+
+    if not losses:
+        return corn_logits.sum() * 0.0
+    return torch.stack(losses).mean()
+
+
+def dual_teacher_kl_anchor_loss(
+    student_corn_logits: torch.Tensor,
+    teacher_v82_probs4: torch.Tensor,
+    teacher_v93_probs4: torch.Tensor,
+    target: torch.Tensor,
+    tier4_labels: torch.Tensor,
+    seam_visible: torch.Tensor | None = None,
+    lambda_bare: float = 0.22,
+    lambda_frost: float = 0.40,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Dual KL distillation anchor preventing precision regression during `v9_v4` recall recovery.
+
+    - Bare-roof KL anchor to frozen `v8.2` on verified bare pixels (`tier_4 == 0 & target == 1`).
+    - Cleared-frost KL anchor to frozen `v9_v3` on legal frost pixels (`tier_4 == 1 & target == 2`),
+      restricted to confirmed standing-seam frames when `seam_visible` is provided.
+    Returns `(weighted_total, kl_bare, kl_frost)`.
+    """
+    s_p4 = corn_logits_to_probs(student_corn_logits).clamp(1e-5, 1.0)
+    t82 = teacher_v82_probs4.clamp(1e-5, 1.0)
+    t93 = teacher_v93_probs4.clamp(1e-5, 1.0)
+
+    bare_mask = ((tier4_labels[:, None, None] == 0) & (target == 1)).float()
+    kl_bare_px = (t82 * (t82.log() - s_p4.log())).sum(dim=1)
+    kl_bare = (kl_bare_px * bare_mask).sum() / bare_mask.sum().clamp_min(1.0)
+
+    frost_cond = (tier4_labels[:, None, None] == 1) & (target == 2)
+    if seam_visible is not None:
+        frost_cond = frost_cond & (seam_visible[:, None, None] > 0.5)
+    frost_mask = frost_cond.float()
+    kl_frost_px = (t93 * (t93.log() - s_p4.log())).sum(dim=1)
+    kl_frost = (kl_frost_px * frost_mask).sum() / frost_mask.sum().clamp_min(1.0)
+
+    total = float(lambda_bare) * kl_bare + float(lambda_frost) * kl_frost
+    return total, kl_bare, kl_frost
+
