@@ -149,6 +149,17 @@ class Config:
     max_roof_bg_prob: float = float(os.getenv("ROOFCHECK_MAX_ROOF_BG_PROB", "0.25"))
     pixel_snow_thresh: float = float(os.getenv("ROOFCHECK_PIXEL_SNOW_THRESH", "0.55"))
     corn_heavy_pixel_thresh: float = float(os.getenv("ROOFCHECK_CORN_HEAVY_PIXEL_THRESH", "0.48"))
+    corn_z2_shift: float = float(os.getenv("ROOFCHECK_CORN_Z2_SHIFT", "0.0"))
+    corn_z2_seam_damp: float = float(os.getenv("ROOFCHECK_CORN_Z2_SEAM_DAMP", "0.85"))
+    enable_conditional_zoom: bool = _env_bool("ROOFCHECK_ENABLE_CONDITIONAL_ZOOM", False)
+    zoom_model_xml: Path | None = _optional_default_path(
+        "ROOFCHECK_ZOOM_MODEL_XML",
+        "/models/snowclearance_v9_corn252.xml",
+        "models/snowclearance_v9_corn252.xml",
+    )
+    zoom_min_roof_frac: float = float(os.getenv("ROOFCHECK_ZOOM_MIN_ROOF_FRAC", "0.002"))
+    zoom_max_roof_frac: float = float(os.getenv("ROOFCHECK_ZOOM_MAX_ROOF_FRAC", "0.035"))
+    zoom_beta_max: float = float(os.getenv("ROOFCHECK_ZOOM_BETA_MAX", "0.80"))
     max_viol_bg_prob: float = float(os.getenv("ROOFCHECK_MAX_VIOL_BG_PROB", "0.22"))
     min_roof_comp_frame_frac: float = float(os.getenv("ROOFCHECK_MIN_ROOF_COMP_FRAC", "0.015"))
 

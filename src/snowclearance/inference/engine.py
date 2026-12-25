@@ -100,6 +100,189 @@ def parse_ov_outputs(
     return seg, gate, cls_emb, patch_tokens, eave_logits, roof_type_logit
 
 
+def compute_structure_tensor_coherency(
+    rgb: np.ndarray,
+    out_hw: tuple[int, int] | None = None,
+) -> np.ndarray:
+    """Compute multi-scale Weickert 2D structure-tensor coherency C_rho in [0, 1] (high on standing-seam ribs)."""
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+    if out_hw is not None and gray.shape[:2] != out_hw:
+        gray = cv2.resize(gray, (out_hw[1], out_hw[0]), interpolation=cv2.INTER_AREA)
+
+    c_max = np.zeros_like(gray, dtype=np.float32)
+    for sigma, rho in ((0.8, 3.0), (1.5, 6.0)):
+        sm = cv2.GaussianBlur(gray, (0, 0), sigmaX=sigma)
+        ix = cv2.Sobel(sm, cv2.CV_32F, 1, 0, ksize=3)
+        iy = cv2.Sobel(sm, cv2.CV_32F, 0, 1, ksize=3)
+        jxx = cv2.GaussianBlur(ix * ix, (0, 0), sigmaX=rho)
+        jyy = cv2.GaussianBlur(iy * iy, (0, 0), sigmaX=rho)
+        jxy = cv2.GaussianBlur(ix * iy, (0, 0), sigmaX=rho)
+        tr = jxx + jyy
+        diff = jxx - jyy
+        disc = np.sqrt(np.maximum(diff * diff + 4.0 * jxy * jxy, 0.0))
+        # Coherency C = ((lam1 - lam2) / (lam1 + lam2 + eps))^2 with additive energy floor
+        c_scale = (disc / (tr + 2e-3)) ** 2
+        c_max = np.maximum(c_max, c_scale)
+    return np.clip(c_max, 0.0, 1.0).astype(np.float32)
+
+
+def apply_corn_z2_logit_adjustment(
+    probs_4s: np.ndarray,
+    z2_shift: float,
+    seam_coherency: np.ndarray | None = None,
+    seam_damp: float = 0.85,
+) -> np.ndarray:
+    """Apply seam-gated post-hoc CORN rank-2 prior-shift adjustment while keeping p0 (bg) and p1 (bare) invariant."""
+    if abs(float(z2_shift)) < 1e-6:
+        return probs_4s
+    p0, p1, p2, p3 = probs_4s[0], probs_4s[1], probs_4s[2], probs_4s[3]
+    snow_tot = np.clip(p2 + p3, 0.0, 1.0)
+    q2 = np.clip(p3 / np.maximum(snow_tot, 1e-6), 1e-5, 1.0 - 1e-5)
+    z2 = np.log(q2 / (1.0 - q2))
+    if seam_coherency is not None:
+        eff_shift = float(z2_shift) * np.clip(1.0 - float(seam_damp) * seam_coherency, 0.0, 1.0)
+    else:
+        eff_shift = float(z2_shift)
+    q2_adj = _sigmoid_np(z2 + eff_shift).astype(np.float32)
+    p3_adj = snow_tot * q2_adj
+    p2_adj = snow_tot * (1.0 - q2_adj)
+    return np.stack([p0, p1, p2_adj, p3_adj], axis=0).astype(np.float32)
+
+
+def compute_context_padded_zoom_box(
+    roof_mask_s1: np.ndarray,
+    img_w: int,
+    img_h: int,
+) -> tuple[int, int, int, int] | None:
+    """Compute a 2.5x context-padded square crop box (x0, y0, x1, y1) in raw RGB coords centered on Stage-1 roof."""
+    sh, sw = roof_mask_s1.shape[:2]
+    ys, xs = np.nonzero(roof_mask_s1)
+    if len(ys) == 0:
+        return None
+    # Map Stage-1 roof bbox to raw RGB coordinates
+    rx0 = float(xs.min()) * (img_w / max(sw, 1))
+    rx1 = float(xs.max() + 1) * (img_w / max(sw, 1))
+    ry0 = float(ys.min()) * (img_h / max(sh, 1))
+    ry1 = float(ys.max() + 1) * (img_h / max(sh, 1))
+    cx, cy = 0.5 * (rx0 + rx1), 0.5 * (ry0 + ry1)
+    bw, bh = max(1.0, rx1 - rx0), max(1.0, ry1 - ry0)
+
+    short_side = float(min(img_w, img_h))
+    side = float(np.clip(2.5 * max(bw, bh), 0.35 * short_side, 0.50 * short_side))
+    side_i = max(32, min(int(round(side)), img_w, img_h))
+    x0 = int(np.clip(round(cx - 0.5 * side_i), 0, max(0, img_w - side_i)))
+    y0 = int(np.clip(round(cy - 0.5 * side_i), 0, max(0, img_h - side_i)))
+    return x0, y0, x0 + side_i, y0 + side_i
+
+
+def fuse_context_locked_zoom_probs(
+    probs4_s1: np.ndarray,
+    probs4_crop: np.ndarray,
+    crop_box_xyxy: tuple[int, int, int, int],
+    img_w: int,
+    img_h: int,
+    ground_veto_mask_s1: np.ndarray | None = None,
+    beta_max: float = 0.80,
+) -> tuple[np.ndarray, dict]:
+    """Asymmetrically fuse Stage-2 zoomed 4-class CORN probs locked strictly to Stage-1's global roof support & veto."""
+    sh, sw = probs4_s1.shape[1], probs4_s1.shape[2]
+    x0, y0, x1, y1 = crop_box_xyxy
+    sx0 = int(np.clip(round(x0 * sw / max(img_w, 1)), 0, sw - 1))
+    sy0 = int(np.clip(round(y0 * sh / max(img_h, 1)), 0, sh - 1))
+    sx1 = int(np.clip(round(x1 * sw / max(img_w, 1)), sx0 + 1, sw))
+    sy1 = int(np.clip(round(y1 * sh / max(img_h, 1)), sy0 + 1, sh))
+    cw, ch = sx1 - sx0, sy1 - sy0
+
+    # Project zoomed 4-class probs into full-frame Stage-1 grid
+    p2_full = probs4_s1.copy()
+    for c in range(4):
+        p2_full[c, sy0:sy1, sx0:sx1] = cv2.resize(
+            probs4_crop[c].astype(np.float32), (cw, ch), interpolation=cv2.INTER_LINEAR
+        )
+
+    # Cosine-feathered blend weight beta(u) in [0, beta_max] tapering to 0 across outer 12% border
+    beta_map = np.zeros((sh, sw), dtype=np.float32)
+    by = np.ones(ch, dtype=np.float32)
+    bx = np.ones(cw, dtype=np.float32)
+    my = max(1, int(round(0.12 * ch)))
+    mx = max(1, int(round(0.12 * cw)))
+    if my > 0 and 2 * my < ch:
+        ramp_y = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, my, dtype=np.float32)))
+        by[:my] = ramp_y
+        by[-my:] = ramp_y[::-1]
+    if mx > 0 and 2 * mx < cw:
+        ramp_x = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, mx, dtype=np.float32)))
+        bx[:mx] = ramp_x
+        bx[-mx:] = ramp_x[::-1]
+    beta_map[sy0:sy1, sx0:sx1] = float(beta_max) * np.outer(by, bx)
+
+    # Extract conditional CORN probabilities (q0, q1, q2) from Stage-1 and Stage-2
+    def _to_q(p4: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        q0 = np.clip(1.0 - p4[0], 0.0, 1.0)
+        c2 = np.clip(p4[2] + p4[3], 0.0, 1.0)
+        q1 = np.clip(c2 / np.maximum(q0, 1e-6), 0.0, 1.0)
+        q2 = np.clip(p4[3] / np.maximum(c2, 1e-6), 0.0, 1.0)
+        return q0, q1, q2
+
+    q0_1, q1_1, q2_1 = _to_q(probs4_s1)
+    q0_2, q1_2, q2_2 = _to_q(p2_full)
+
+    # Hard Stage-1 support envelope: M_allow = Dilate(M_roof^(1), r=6px) \ M_veto^(1)
+    m_roof_s1 = q0_1 >= 0.50
+    k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    m_allow = cv2.dilate(m_roof_s1.astype(np.uint8), k_dil) > 0
+    if ground_veto_mask_s1 is not None:
+        gv = ground_veto_mask_s1
+        if gv.shape != (sh, sw):
+            gv = cv2.resize(gv.astype(np.uint8), (sw, sh), interpolation=cv2.INTER_NEAREST) > 0
+        m_allow &= ~gv
+
+    in_crop = np.zeros((sh, sw), dtype=bool)
+    in_crop[sy0:sy1, sx0:sx1] = True
+    m_allow_crop = m_allow & in_crop
+
+    # Outside M_allow: Stage-2 can only suppress false roofs, never hallucinate new ones!
+    q0_sup = np.minimum(q0_1, 0.5 * q0_1 + 0.5 * q0_2)
+    q0_f = np.where(m_allow_crop, 0.65 * q0_1 + 0.35 * q0_2, np.where(in_crop, q0_sup, q0_1))
+    q1_f = np.where(m_allow_crop, (1.0 - beta_map) * q1_1 + beta_map * q1_2, q1_1)
+    q2_f = np.where(m_allow_crop, (1.0 - beta_map) * q2_1 + beta_map * q2_2, q2_1)
+
+    c1_f = np.clip(q0_f, 0.0, 1.0)
+    c2_f = c1_f * np.clip(q1_f, 0.0, 1.0)
+    c3_f = c2_f * np.clip(q2_f, 0.0, 1.0)
+    fused_4 = np.stack(
+        [
+            np.clip(1.0 - c1_f, 0.0, 1.0),
+            np.clip(c1_f - c2_f, 0.0, 1.0),
+            np.clip(c2_f - c3_f, 0.0, 1.0),
+            np.clip(c3_f, 0.0, 1.0),
+        ],
+        axis=0,
+    ).astype(np.float32)
+    fused_4 = fused_4 / np.maximum(fused_4.sum(axis=0, keepdims=True), 1e-6)
+
+    # Guardrail 4: verify dense distant snow for conditional low_roof_area relaxation (<1.8% -> >=0.4%)
+    m_f = c1_f >= 0.50
+    if m_f.any():
+        snow_m = m_f & (c2_f >= 0.40)
+        mean_q2_f = float(q2_f[snow_m].mean()) if snow_m.any() else 0.0
+        p3_over_q0 = float(c3_f[m_f].sum() / max(float(c1_f[m_f].sum()), 1e-6))
+        delta_q1 = abs(float(q1_f[m_f].mean()) - float(q1_1[m_f].mean()))
+    else:
+        mean_q2_f, p3_over_q0, delta_q1 = 0.0, 0.0, 1.0
+
+    verified_distant = bool(mean_q2_f >= 0.60 and p3_over_q0 >= 0.35 and delta_q1 < 0.30)
+    info = {
+        "zoom_triggered": True,
+        "zoom_box_xyxy": [int(x0), int(y0), int(x1), int(y1)],
+        "zoom_verified_distant_snow": verified_distant,
+        "zoom_mean_q2_fused": round(mean_q2_f, 4),
+        "zoom_p3_over_q0": round(p3_over_q0, 4),
+        "zoom_delta_q1": round(delta_q1, 4),
+    }
+    return fused_4, info
+
+
 def _seg_to_probs_and_frost(
     seg: np.ndarray,
     w: int,
@@ -107,6 +290,9 @@ def _seg_to_probs_and_frost(
     fused_roof_prob: np.ndarray | None = None,
     ground_prob: np.ndarray | None = None,
     ground_veto_thresh: float = 0.85,
+    corn_z2_shift: float = 0.0,
+    corn_z2_seam_damp: float = 0.85,
+    rgb_for_seam: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None, bool, float]:
     """Convert 3-class logits OR 4-class CORN probs `(C, Hs, Ws)` -> `(probs_3hw, frost_prob_hw, is_4class, removed_frac)`."""
     if seg.shape[0] == 4:
@@ -117,6 +303,19 @@ def _seg_to_probs_and_frost(
             probs_4s = np.clip(seg, 0.0, 1.0).astype(np.float32)
         else:
             probs_4s = softmax(seg, axis=0).astype(np.float32)
+
+        if abs(float(corn_z2_shift)) >= 1e-6:
+            c_seam = (
+                compute_structure_tensor_coherency(rgb_for_seam, out_hw=probs_4s.shape[1:])
+                if rgb_for_seam is not None
+                else None
+            )
+            probs_4s = apply_corn_z2_logit_adjustment(
+                probs_4s,
+                z2_shift=corn_z2_shift,
+                seam_coherency=c_seam,
+                seam_damp=corn_z2_seam_damp,
+            )
 
         removed_frac = 0.0
         if fused_roof_prob is not None or ground_prob is not None:
@@ -466,6 +665,67 @@ class RoofCheckEngine:
                 )
         roof_verify_ms = (time.perf_counter() - t_depth) * 1000.0
 
+        zoom_info: dict = {"zoom_triggered": False, "zoom_verified_distant_snow": False}
+        if (
+            self.cfg.enable_conditional_zoom
+            and seg.shape[0] == 4
+            and vp in ("elevated_oblique", "cctv_overlook")
+        ):
+            s_min_z, s_max_z = float(seg.min()), float(seg.max())
+            s_sum_z = float(seg.sum(axis=0).mean())
+            p4_s1 = (
+                np.clip(seg, 0.0, 1.0).astype(np.float32)
+                if (s_min_z >= -1e-3 and s_max_z <= 1.0 + 1e-3 and abs(s_sum_z - 1.0) < 0.05)
+                else softmax(seg, axis=0).astype(np.float32)
+            )
+            gv_mask_s1 = (
+                (ground_prob >= self.cfg.ground_veto_thresh)
+                if ground_prob is not None
+                else None
+            )
+            roof_m_s1 = (1.0 - p4_s1[0]) >= 0.50
+            if gv_mask_s1 is not None:
+                gv_rs = (
+                    cv2.resize(gv_mask_s1.astype(np.uint8), (p4_s1.shape[2], p4_s1.shape[1]), interpolation=cv2.INTER_NEAREST) > 0
+                    if gv_mask_s1.shape != roof_m_s1.shape
+                    else gv_mask_s1
+                )
+                roof_m_s1 = roof_m_s1 & (~gv_rs)
+            roof_frac_s1 = float(roof_m_s1.mean())
+            snow_m_s1 = roof_m_s1 & ((p4_s1[2] + p4_s1[3]) >= 0.40)
+            mean_q2_s1 = (
+                float((p4_s1[3][snow_m_s1] / np.maximum(p4_s1[2][snow_m_s1] + p4_s1[3][snow_m_s1], 1e-6)).mean())
+                if snow_m_s1.any()
+                else 0.0
+            )
+            trigger_zoom = (self.cfg.zoom_min_roof_frac <= roof_frac_s1 < self.cfg.zoom_max_roof_frac) or (
+                self.cfg.zoom_max_roof_frac <= roof_frac_s1 < 0.06 and 0.15 < mean_q2_s1 < 0.50
+            )
+            if trigger_zoom:
+                zbox = compute_context_padded_zoom_box(roof_m_s1, w, h)
+                if zbox is not None:
+                    crop_im = im.crop(zbox).resize((self.runtime_input_size, self.runtime_input_size), Image.Resampling.BILINEAR)
+                    crop_arr = np.asarray(crop_im, dtype=np.float32) / 255.0
+                    crop_inp = np.transpose((crop_arr - MEAN) / STD, (2, 0, 1))[None, ...].copy()
+                    seg_z, _, _, _, _, _ = self._run_model(crop_inp)
+                    if seg_z.shape[0] == 4:
+                        sz_min, sz_max = float(seg_z.min()), float(seg_z.max())
+                        sz_sum = float(seg_z.sum(axis=0).mean())
+                        p4_crop = (
+                            np.clip(seg_z, 0.0, 1.0).astype(np.float32)
+                            if (sz_min >= -1e-3 and sz_max <= 1.0 + 1e-3 and abs(sz_sum - 1.0) < 0.05)
+                            else softmax(seg_z, axis=0).astype(np.float32)
+                        )
+                        seg, zoom_info = fuse_context_locked_zoom_probs(
+                            probs4_s1=p4_s1,
+                            probs4_crop=p4_crop,
+                            crop_box_xyxy=zbox,
+                            img_w=w,
+                            img_h=h,
+                            ground_veto_mask_s1=gv_mask_s1,
+                            beta_max=self.cfg.zoom_beta_max,
+                        )
+
         probs, frost_prob, is_4class_corn, ground_veto_removed_frac = _seg_to_probs_and_frost(
             seg,
             w,
@@ -473,6 +733,9 @@ class RoofCheckEngine:
             fused_roof_prob=fused_roof_prob,
             ground_prob=ground_prob,
             ground_veto_thresh=self.cfg.ground_veto_thresh,
+            corn_z2_shift=self.cfg.corn_z2_shift,
+            corn_z2_seam_damp=self.cfg.corn_z2_seam_damp,
+            rgb_for_seam=rgb,
         )
         eave_prob = (
             cv2.resize(_sigmoid_np(eave_logits.astype(np.float32)), (w, h), interpolation=cv2.INTER_LINEAR)
@@ -525,6 +788,8 @@ class RoofCheckEngine:
             depth_map=depth_map,
         )
         feats["roof_verifier_active"] = fused_roof_prob is not None
+        feats["zoom_verified_distant_snow"] = bool(zoom_info.get("zoom_verified_distant_snow", False))
+        feats["zoom_triggered"] = bool(zoom_info.get("zoom_triggered", False))
         temporal_luma_delta: float | None = None
         if camera_id and camera_id in self.camera_bare_luma and feats["roof_mask"].any():
             gray_cur = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)

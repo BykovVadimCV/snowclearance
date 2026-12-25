@@ -695,5 +695,75 @@ def test_track07_fused_roof_verifier_trainer_and_notebook(tmp_path: Path):
     assert "roof_verifier_fusion.npy" in src
 
 
+def test_corn_z2_logit_adjustment_invariance_and_seam_damping():
+    from snowclearance.inference.engine import (
+        apply_corn_z2_logit_adjustment,
+        compute_structure_tensor_coherency,
+    )
+
+    # Construct 4-class CORN probs [p0=bg, p1=bare, p2=frost, p3=heavy]
+    probs_4 = np.zeros((4, 64, 64), dtype=np.float32)
+    probs_4[0] = 0.10
+    probs_4[1] = 0.10
+    probs_4[2] = 0.60  # frost (q2 = 0.20 / 0.80 = 0.25)
+    probs_4[3] = 0.20
+
+    # Vertical standing-seam stripes on left half, flat matte snow on right half
+    rgb = np.full((64, 64, 3), 210, dtype=np.uint8)
+    for x in range(0, 32, 4):
+        rgb[:, x : x + 2, :] = 120
+    c_seam = compute_structure_tensor_coherency(rgb, out_hw=(64, 64))
+    assert float(c_seam[:, 4:28].mean()) > 0.65
+    assert float(c_seam[:, 48:62].mean()) < 0.05
+
+    adj = apply_corn_z2_logit_adjustment(probs_4, z2_shift=1.015, seam_coherency=c_seam, seam_damp=0.85)
+    # p0 (sky/bg) and p1 (bare metal) MUST remain identically invariant everywhere
+    assert np.allclose(adj[0], probs_4[0], atol=1e-6)
+    assert np.allclose(adj[1], probs_4[1], atol=1e-6)
+    assert np.allclose(adj.sum(axis=0), 1.0, atol=1e-5)
+    # Matte overcast right half shifts strongly toward class 3; ribbed left half stays dampened
+    assert float(adj[3, :, 48:62].mean()) > float(adj[3, :, 4:28].mean()) + 0.10
+
+
+def test_rank2_context_locked_zoom_fusion():
+    from snowclearance.inference.engine import (
+        compute_context_padded_zoom_box,
+        fuse_context_locked_zoom_probs,
+    )
+
+    # Small distant roof (~1% area) centered in a 392x392 Stage-1 grid
+    p4_s1 = np.zeros((4, 392, 392), dtype=np.float32)
+    p4_s1[0] = 0.95  # background everywhere
+    p4_s1[1] = 0.05
+    p4_s1[0, 180:212, 180:212] = 0.10  # small 32x32 roof (0.67% area)
+    p4_s1[1, 180:212, 180:212] = 0.10
+    p4_s1[2, 180:212, 180:212] = 0.60  # Stage-1 sees mostly frost (q2=0.25)
+    p4_s1[3, 180:212, 180:212] = 0.20
+
+    roof_m = (1.0 - p4_s1[0]) >= 0.50
+    zbox = compute_context_padded_zoom_box(roof_m, img_w=784, img_h=784)
+    assert zbox is not None
+    x0, y0, x1, y1 = zbox
+    assert (x1 - x0) == (y1 - y0) and 270 <= (x1 - x0) <= 400
+
+    # Stage-2 crop falsely predicts roof EVERYWHERE (simulating hallucination on courtyard/balcony)
+    # AND predicts strong heavy snow (q2=0.90) on the roof
+    p4_crop = np.zeros((4, 392, 392), dtype=np.float32)
+    p4_crop[0] = 0.05
+    p4_crop[1] = 0.10
+    p4_crop[2] = 0.085
+    p4_crop[3] = 0.765
+
+    fused, info = fuse_context_locked_zoom_probs(p4_s1, p4_crop, zbox, img_w=784, img_h=784, beta_max=0.80)
+    assert info["zoom_triggered"] is True
+    assert info["zoom_verified_distant_snow"] is True
+    # Outside M_allow (e.g., corner of crop at [140, 140]), Stage-2 MUST NOT hallucinate roof!
+    assert float(1.0 - fused[0, 140, 140]) <= float(1.0 - p4_s1[0, 140, 140]) + 1e-5
+    # Inside Stage-1 roof center [196, 196], heavy snow p3 jumps strongly from 0.20 -> >0.55
+    assert float(fused[3, 196, 196]) > 0.55
+
+
+
+
 
 

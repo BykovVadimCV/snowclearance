@@ -315,6 +315,8 @@ def decide_moscow_code_verdict(
         }
 
     eff_min_roof = 0.003 if has_roi else cfg.min_roof_frac
+    if feats.get("zoom_verified_distant_snow", False):
+        eff_min_roof = min(eff_min_roof, 0.004)
     if feats["roof_frac"] < eff_min_roof and not depth_verified_eave_overhang:
         if has_icicles:
             return {
