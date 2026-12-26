@@ -115,6 +115,7 @@ class Config:
         "configs/calibration_v8_2_final.json",
     )
     stacked_judge_json: Path | None = _default_stacked_judge_path()
+    phase2_snow_min_prob: float = float(os.getenv("ROOFCHECK_PHASE2_SNOW_MIN_PROB", "0.50"))
     bundle_manifest_json: Path | None = _default_path(
         "ROOFCHECK_BUNDLE_MANIFEST_JSON",
         "/app/configs/bundle_manifest.sha256.json",

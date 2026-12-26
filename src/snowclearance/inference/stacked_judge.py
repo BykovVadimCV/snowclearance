@@ -477,21 +477,26 @@ def decide_moscow_code_verdict(
     ):
         fails = []
 
-    # Symmetrical Phase-2 token-judge frost veto on close-up on_roof cleared roofs:
-    # when the out-of-fold 768-D DINOv2 + geometry judge confidently predicts cleared (< 0.38) on a
-    # large close-up roof dominated by residual frost (snow < 40%, frost >= 22%), clear the false alarm.
+    # Symmetrical Phase-2 calibrated-posterior veto: when the out-of-fold 768-D DINOv2 + geometry
+    # judge predicts cleared below `cfg.phase2_snow_min_prob` (default 0.50 Bayes cutoff), do not
+    # force `violation_snow` by clipping a low posterior up to 0.52 (icicles still trigger Rule 2).
     if (
         use_phase2_judge
         and stacked_p is not None
         and not fails
-        and not has_icicles
-        and vp == "on_roof"
-        and feats["roof_frac"] >= 0.40
-        and float(feats.get("thin_frost_frac", 0.0)) >= 0.22
-        and feats["snow_frac"] < 0.40
-        and stacked_p < 0.38
+        and stacked_p < float(cfg.phase2_snow_min_prob)
     ):
-        fails.append("on_roof_phase2_frost_veto")
+        if (
+            not has_icicles
+            and vp == "on_roof"
+            and feats["roof_frac"] >= 0.40
+            and float(feats.get("thin_frost_frac", 0.0)) >= 0.22
+            and feats["snow_frac"] < 0.40
+            and stacked_p < 0.38
+        ):
+            fails.append("on_roof_phase2_frost_veto")
+        else:
+            fails.append("phase2_judge_below_posterior")
 
     diag = {
         **stack_diag,
