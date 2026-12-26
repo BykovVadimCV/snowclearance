@@ -763,7 +763,48 @@ def test_rank2_context_locked_zoom_fusion():
     assert float(fused[3, 196, 196]) > 0.55
 
 
+def test_lowdim_pca_coral_leace_judge_trainer(tmp_path: Path):
+    from snowclearance.inference.stacked_judge import Phase1StackedJudge
+    from snowclearance.training.lowdim_judge_trainer import (
+        fit_leace_eraser,
+        fit_lowdim_v9_judge,
+    )
 
+    rng = np.random.default_rng(7)
+    n_real, n_synth, d_tok, d_tab = 80, 60, 32, 4
+    y_real = np.array([0] * 55 + [1] * 25, dtype=np.int32)
+    y_synth = np.array([0] * 20 + [1] * 40, dtype=np.int32)
+    y = np.concatenate([y_real, y_synth])
+    is_synth = np.array([False] * n_real + [True] * n_synth, dtype=bool)
+    groups = [f"g_{i // 2}" for i in range(len(y))]
 
+    # Shared snow signal along dim 0, strong domain-shift artifact along dim 1
+    X_tok = rng.normal(0.0, 0.5, size=(len(y), d_tok))
+    X_tok[:, 0] += 1.6 * y
+    X_tok[is_synth, 1] += 3.5  # strong synthetic-vs-real shortcut!
+    X_tab = rng.normal(0.0, 0.5, size=(len(y), d_tab))
+    X_tab[:, 0] += 1.8 * y
 
+    # 1) Verify LEACE erases linear correlation with `is_synth`
+    P = fit_leace_eraser(X_tok[:, :8], is_synth, reg=1e-6)
+    Z_erased = X_tok[:, :8] @ P.T
+    cov_zd = np.abs(np.cov(Z_erased.T, is_synth.astype(np.float64))[:-1, -1])
+    assert float(cov_zd.max()) < 1e-4
 
+    # 2) Verify full judge fit, symmetric Beta (a == b), and Phase1StackedJudge round-trip
+    fnames = [f"f{i}" for i in range(d_tab)]
+    jdict, metrics = fit_lowdim_v9_judge(
+        X_tok, X_tab, y, is_synth, groups, fnames, n_pca=6, n_splits=4, seed=42
+    )
+    assert jdict["schema"] == "roofcheck_phase2_stacked_judge_v2"
+    assert jdict["beta_calibration"]["a_log_s"] == jdict["beta_calibration"]["b_neg_log_1_minus_s"]
+    assert metrics["oof_real_roc_auc"] > 0.85
+
+    jp = tmp_path / "lowdim_judge.json"
+    jp.write_text(json.dumps(jdict), encoding="utf-8")
+    judge = Phase1StackedJudge(jp)
+    assert judge.loaded and judge.is_phase2_corn and judge.uses_tokens
+
+    p_neg, _ = judge.score({f"f{i}": float(X_tab[0, i]) for i in range(d_tab)}, X_tok[0].astype(np.float32))
+    p_pos, _ = judge.score({f"f{i}": float(X_tab[65, i]) for i in range(d_tab)}, X_tok[65].astype(np.float32))
+    assert p_neg is not None and p_pos is not None and p_pos > p_neg + 0.30
