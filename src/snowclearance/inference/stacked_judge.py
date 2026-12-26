@@ -377,6 +377,7 @@ def decide_moscow_code_verdict(
         not has_roi
         and not has_callouts
         and not depth_verified_distant_roof
+        and not bool(feats.get("zoom_verified_distant_snow", False))
         and feats["roof_frac"] < 0.045
         and feats["largest_blob_frame_frac"] < cfg.min_bank_frame_frac
     )
