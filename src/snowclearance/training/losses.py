@@ -166,20 +166,23 @@ def logit_adjusted_asym_focal_corn_loss(
     eave_boost: float = 2.5,
     rank_weights: tuple[float, float, float] = (1.0, 1.35, 1.25),
     z2_log_prior_ratio: float = 1.015,
-    z2_tau: float = 0.65,
-    z2_gamma_pos: float = 1.5,
-    z2_gamma_neg: float = 0.5,
+    z2_tau: float = 0.75,
+    z2_gamma_pos: float = 0.0,
+    z2_gamma_neg: float = 1.0,
+    z2_pos_weight: float = 1.5,
 ) -> torch.Tensor:
-    """CORN ordinal loss with Logit-Adjusted + Positive-Focused Asymmetric Focal Rank 2 (`S2`).
+    """CORN ordinal loss with Logit-Adjusted + Asymmetric Focal Rank 2 (`S2`).
 
     - Ranks 0 and 1 (`y >= 1`, `y >= 2 | y >= 1`) use exact eave-weighted CORN BCE so roof
       localization (`p0`) and bare-vs-snow separation (`p1`) remain unchanged.
     - Rank 2 (`y >= 3 | y >= 2`, heavy snow vs. legal <5 cm frost) applies:
         1) Logit adjustment `z2_tilde = z2 - tau * ln(rho_2)` (Menon et al., 2021) to undo
            sampler-induced prior suppression of heavy snow inside `S2`.
-        2) Positive-focused Asymmetric Focal weighting (`gamma_pos=1.5` on hard missed heavy snow,
-           gentle `gamma_neg=0.5` on legal frost, `m=0`) to mine deeply shadowed matte overcast
-           snow without extinguishing borderline frost gradients.
+        2) Asymmetric Focal weighting (Ridnik et al., 2021) with `z2_gamma_pos <= z2_gamma_neg`
+           (`gamma_pos=0.0`, `gamma_neg=1.0`, `z2_pos_weight=1.5`): because `(1 - p_t) in [0, 1]`,
+           keeping `gamma_pos=0.0` preserves full gradient on missed heavy-snow pixels while
+           `gamma_neg=1.0` gently attenuates easy legal-frost negatives without crushing borderline
+           frost gradients.
     """
     valid = target != IGNORE_INDEX
     if not valid.any():
@@ -213,6 +216,9 @@ def logit_adjusted_asym_focal_corn_loss(
                 )
                 focal_w = (1.0 - pt).clamp(min=0.0).pow(gamma)
                 bce = focal_w * bce
+            if z2_pos_weight != 1.0:
+                pos_w = torch.where(t_bin > 0.5, torch.full_like(bce, float(z2_pos_weight)), torch.ones_like(bce))
+                bce = pos_w * bce
             losses.append(rank_weights[2] * (bce * w_k).sum() / w_k.sum().clamp(min=1.0))
 
     if not losses:
