@@ -126,7 +126,12 @@ class Config:
         if os.getenv("ROOFCHECK_CAMERA_ROIS_JSON")
         else None
     )
-    model_version: str = os.getenv("ROOFCHECK_MODEL_VERSION", "snowclearance_v8_2_final_corn392_int8")
+    model_version: str = os.getenv(
+        "ROOFCHECK_MODEL_VERSION",
+        "snowclearance_v9_v4c_corn392_int8"
+        if "v9" in _default_model_path().name
+        else "snowclearance_v8_2_final_corn392_int8",
+    )
     verify_bundle_hashes: bool = _env_bool("ROOFCHECK_VERIFY_HASHES", False)
 
     # Verdict Mode:
@@ -152,11 +157,18 @@ class Config:
     corn_heavy_pixel_thresh: float = float(os.getenv("ROOFCHECK_CORN_HEAVY_PIXEL_THRESH", "0.48"))
     corn_z2_shift: float = float(os.getenv("ROOFCHECK_CORN_Z2_SHIFT", "0.0"))
     corn_z2_seam_damp: float = float(os.getenv("ROOFCHECK_CORN_Z2_SEAM_DAMP", "0.85"))
-    enable_conditional_zoom: bool = _env_bool("ROOFCHECK_ENABLE_CONDITIONAL_ZOOM", False)
-    zoom_model_xml: Path | None = _optional_default_path(
-        "ROOFCHECK_ZOOM_MODEL_XML",
-        "/models/snowclearance_v9_corn252.xml",
-        "models/snowclearance_v9_corn252.xml",
+    enable_conditional_zoom: bool = _env_bool("ROOFCHECK_ENABLE_CONDITIONAL_ZOOM", True)
+    zoom_model_xml: Path | None = (
+        _optional_default_path(
+            "ROOFCHECK_ZOOM_MODEL_XML",
+            "/models/snowclearance_v9_v4c_corn252.xml",
+            "models/snowclearance_v9_v4c_corn252.xml",
+        )
+        or _optional_default_path(
+            "ROOFCHECK_ZOOM_MODEL_XML",
+            "/models/snowclearance_v9_corn252.xml",
+            "models/snowclearance_v9_corn252.xml",
+        )
     )
     zoom_min_roof_frac: float = float(os.getenv("ROOFCHECK_ZOOM_MIN_ROOF_FRAC", "0.002"))
     zoom_max_roof_frac: float = float(os.getenv("ROOFCHECK_ZOOM_MAX_ROOF_FRAC", "0.035"))

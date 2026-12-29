@@ -808,3 +808,207 @@ def test_lowdim_pca_coral_leace_judge_trainer(tmp_path: Path):
     p_neg, _ = judge.score({f"f{i}": float(X_tab[0, i]) for i in range(d_tab)}, X_tok[0].astype(np.float32))
     p_pos, _ = judge.score({f"f{i}": float(X_tab[65, i]) for i in range(d_tab)}, X_tok[65].astype(np.float32))
     assert p_neg is not None and p_pos is not None and p_pos > p_neg + 0.30
+
+
+def test_soft_roof_eave_only_clearance_and_thin_green_eave_roi():
+    import cv2
+    from snowclearance.geometry.roi_router import apply_soft_eave_ring, resolve_roi_and_callouts
+
+    cfg = Config(strict_binary=False)
+    cal = Calibrator(None)
+    base_feats = {
+        "roof_area_pct": 24.0,
+        "roof_frac": 0.24,
+        "raw_score": 0.90,
+        "has_roi": False,
+        "has_callouts": False,
+        "largest_blob_fill": 0.85,
+        "largest_blob_frame_frac": 0.20,
+        "bridged_panel_fill": 0.85,
+        "eave_matte_fill": 0.25,
+        "matte_dome_on_roof": 0.60,
+        "matte_dome_in_snow": 0.80,
+        "dark_or_edge_break": 0.05,
+        "snow_grad_med": 3.5,
+        "roof_scale_px": 240.0,
+        "seam_observable": False,
+        "seam_algn_blk": 0.0,
+        "seam_r_global": 0.0,
+        "seam_radon_hp": 0.0,
+        "seam_fft_dir": 0.0,
+        "blob_median_green_excess": 0.0,
+        "snow_frac": 0.85,
+        "thin_frost_frac": 0.05,
+        "small_frags": 1,
+        "blob_dominance": 0.95,
+        "clean_gap_in_hull": 0.02,
+        "granulometry_05": 0.35,
+        "mask_cleanliness_score": 0.92,
+        "eave_edge_contact": 0.55,
+    }
+
+    # ЖНМ-2005/04 soft roof with cleared eave perimeter -> cleared despite interior flat snow
+    v_clear = decide_moscow_code_verdict(
+        vp="elevated_oblique",
+        gate_conf=0.95,
+        cls_sim=None,
+        cls_thresh=None,
+        override_roof_pct=5.0,
+        feats={**base_feats, "soft_eave_max_clean_frac": 0.52, "soft_bilateral_eave_apron_cleared": False},
+        beta_cal=cal,
+        stacked_judge=None,
+        icicle_boxes=[],
+        roof_type="soft",
+        cfg=cfg,
+    )
+    assert v_clear["code"] == "cleared"
+    assert "soft_roof_eaves_cleared" in v_clear["diag"]["fails"]
+
+    # ЖНМ-2005/04 soft roof with snow-buried eaves -> violation_snow
+    v_viol = decide_moscow_code_verdict(
+        vp="elevated_oblique",
+        gate_conf=0.95,
+        cls_sim=None,
+        cls_thresh=None,
+        override_roof_pct=5.0,
+        feats={**base_feats, "soft_eave_max_clean_frac": 0.08, "soft_bilateral_eave_apron_cleared": False},
+        beta_cal=cal,
+        stacked_judge=None,
+        icicle_boxes=[],
+        roof_type="soft",
+        cfg=cfg,
+    )
+    assert v_viol["code"] == "violation_snow"
+
+    # Thin diagonal green customer eave-strip polygon must stay intact through apply_soft_eave_ring & router
+    h, w = 480, 640
+    img = np.full((h, w, 3), 120, dtype=np.uint8)
+    pts = np.array([[180, 260], [560, 175], [570, 198], [190, 285]], dtype=np.int32)
+    cv2.polylines(img, [pts], isClosed=True, color=(30, 235, 30), thickness=4)
+    fpn_roof = np.zeros((h, w), dtype=bool)
+    cv2.fillPoly(fpn_roof_u8 := np.zeros((h, w), dtype=np.uint8), [pts], 1)
+    fpn_roof = fpn_roof_u8 > 0
+    kept_strip = apply_soft_eave_ring(fpn_roof, 0.18)
+    assert int(kept_strip.sum()) == int(fpn_roof.sum())
+
+    routed = resolve_roi_and_callouts(
+        rgb=img,
+        fpn_roof_mask=fpn_roof,
+        explicit_polygon=None,
+        camera_roi_polygon=None,
+        use_auto_roi=True,
+        roof_type="soft",
+        input_size=392,
+        soft_eave_frac=0.18,
+    )
+    assert routed["roi_source"] == "tier2_customer_green"
+    assert routed["roi_mask"] is not None and int(routed["roi_mask"].sum()) > 100
+
+
+def test_bare_roof_ground_veto_protection_and_sibling_reunion():
+    from snowclearance.geometry.eave_features import extract_roof_and_eave_features
+    from snowclearance.inference.roof_verifier import refine_4class_probs_with_roof_and_ground
+
+    # 1) Dark bare-metal/bitumen roof (c_bare >= 0.48) must not be erased as wet asphalt by ground_prob
+    p4 = np.zeros((4, 32, 32), dtype=np.float32)
+    p4[0] = 0.05
+    p4[1] = 0.85  # bare roof
+    p4[2] = 0.05
+    p4[3] = 0.05
+    # Bottom half is snowy parking lot (c_bare < 0.48)
+    p4[1, 16:, :] = 0.05
+    p4[3, 16:, :] = 0.85
+    ground_prob = np.full((32, 32), 0.90, dtype=np.float32)
+    refined, removed = refine_4class_probs_with_roof_and_ground(
+        p4, fused_roof_prob=None, ground_prob=ground_prob, ground_veto_thresh=0.65
+    )
+    assert float(refined[1, :16, :].mean()) > 0.70  # bare roof preserved
+    assert float(refined[0, 16:, :].mean()) > 0.90  # snowy ground vetoed
+    assert 0.40 <= removed <= 0.60
+
+    # 2) Aligned roof bays split by a central dormer with gentle perspective depth drift reunite
+    h, w = 240, 400
+    rgb = np.full((h, w, 3), 100, dtype=np.uint8)
+    probs = np.zeros((3, h, w), dtype=np.float32)
+    probs[0] = 0.96
+    probs[1] = 0.02
+    probs[2] = 0.02
+    # Right bay (1.3% frame) and center bay (0.9% frame) separated by 28px dormer gap on same roofline
+    probs[0, 70:98, 220:268] = 0.05
+    probs[1, 70:98, 220:268] = 0.90
+    probs[2, 70:98, 220:268] = 0.05
+    probs[0, 72:98, 156:192] = 0.06
+    probs[1, 72:98, 156:192] = 0.89
+    probs[2, 72:98, 156:192] = 0.05
+    depth = np.full((h, w), 0.30, dtype=np.float32)
+    depth[70:98, 220:268] = 0.58
+    depth[72:98, 156:192] = 0.82
+    feats = extract_roof_and_eave_features(
+        rgb=rgb,
+        probs=probs,
+        ov_mask=np.zeros((h, w), dtype=bool),
+        roi_mask=None,
+        ink_rim_mask=None,
+        vp="cctv_overlook",
+        patch_tokens=None,
+        has_callouts=False,
+        cfg=Config(),
+        depth_map=depth,
+        roof_type="soft",
+    )
+    assert feats["roof_frac"] > 0.021
+
+
+def test_icicle_false_positive_guards_and_street_cornice_detection():
+    import cv2
+    from snowclearance.geometry.roi_router import resolve_roi_and_callouts
+    from snowclearance.inference.icicle_detector import detect_icicles
+
+    # 1) Red-brick facade with dark windows/downspout must NOT emit fake red callouts or arrow hints
+    h, w = 480, 360
+    brick = np.zeros((h, w, 3), dtype=np.uint8)
+    brick[:, :] = (185, 45, 40)  # solid red brick facade
+    cv2.rectangle(brick, (60, 80), (140, 210), (45, 45, 50), -1)  # dark window hole
+    cv2.rectangle(brick, (220, 40), (242, 440), (185, 188, 192), -1)  # silver downspout pipe
+    routed = resolve_roi_and_callouts(
+        rgb=brick,
+        fpn_roof_mask=np.zeros((h, w), dtype=bool),
+        explicit_polygon=None,
+        camera_roi_polygon=None,
+        use_auto_roi=True,
+        roof_type="hard",
+        input_size=392,
+        soft_eave_frac=0.18,
+    )
+    assert routed["inspector_callout_boxes_xyxy"] == []
+
+    # 2) Close-up on_roof worker view with >=15% roof and no callouts must skip eave icicle search
+    roof_on = np.zeros((320, 320), dtype=bool)
+    roof_on[80:280, 40:280] = True
+    boxes_on, searched_on = detect_icicles(
+        rgb=np.full((320, 320, 3), 180, dtype=np.uint8),
+        roof=roof_on,
+        excluded=np.zeros((320, 320), dtype=bool),
+        callouts=[],
+        viewpoint="on_roof",
+    )
+    assert boxes_on == [] and searched_on is False
+
+    # 3) Upward street view (roof_frac < 0.005) with bright icicle teeth hanging from a dark cornice against sky
+    sh, sw = 512, 320
+    street = np.full((sh, sw, 3), 85, dtype=np.uint8)
+    street[:200, 145:] = (210, 215, 222)  # overcast sky right/top
+    street[:210, 95:145] = (55, 58, 62)   # dark cornice overhang adjacent to sky
+    for tx in (122, 128, 134, 140):
+        cv2.line(street, (tx, 25), (tx, 95), (230, 236, 242), thickness=2)
+    tiny_stray_roof = np.zeros((sh, sw), dtype=bool)
+    tiny_stray_roof[10:14, 10:14] = True  # <0.01% stray pixels should still allow cornice icicle check
+    boxes_c, searched_c = detect_icicles(
+        rgb=street,
+        roof=tiny_stray_roof,
+        excluded=np.zeros((sh, sw), dtype=bool),
+        callouts=[],
+        viewpoint="junk_ood",
+    )
+    assert searched_c is True and len(boxes_c) >= 1
+

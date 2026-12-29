@@ -57,9 +57,14 @@ def detect_overlay_mask(rgb: np.ndarray) -> tuple[np.ndarray, bool, int]:
     mask = np.zeros((h, w), dtype=bool)
     is_cctv = False
 
-    # 1) Top dark municipal CCTV metadata bar (e.g. ЕЦХД camera header)
+    # 1) Top dark municipal CCTV metadata bar (e.g. ЕЦХД camera header with left-aligned white text)
     top = rgb[: max(1, int(h * 0.16))]
-    dark = (top.mean(axis=(1, 2)) < 24.0) & (np.percentile(top, 90, axis=(1, 2)) < 48.0)
+    right_third = top[:, max(0, int(w * 0.68)) :]
+    dark = (
+        (top.mean(axis=(1, 2)) < 42.0)
+        & (np.percentile(top, 75, axis=(1, 2)) < 26.0)
+        & (np.percentile(right_third, 95, axis=(1, 2)) < 22.0)
+    )
     bar_h = 0
     for flag in dark:
         if not flag:

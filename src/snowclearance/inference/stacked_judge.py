@@ -315,8 +315,8 @@ def decide_moscow_code_verdict(
         }
 
     eff_min_roof = 0.003 if has_roi else cfg.min_roof_frac
-    if feats.get("zoom_verified_distant_snow", False):
-        eff_min_roof = min(eff_min_roof, 0.004)
+    if feats.get("zoom_verified_distant_snow", False) or feats.get("crown_zoom_rescued_roof", False):
+        eff_min_roof = min(eff_min_roof, 0.0035)
     if feats["roof_frac"] < eff_min_roof and not depth_verified_eave_overhang:
         if has_icicles:
             return {
@@ -378,6 +378,7 @@ def decide_moscow_code_verdict(
         and not has_callouts
         and not depth_verified_distant_roof
         and not bool(feats.get("zoom_verified_distant_snow", False))
+        and not bool(feats.get("crown_zoom_rescued_roof", False))
         and feats["roof_frac"] < 0.045
         and feats["largest_blob_frame_frac"] < cfg.min_bank_frame_frac
     )
@@ -454,6 +455,24 @@ def decide_moscow_code_verdict(
     ):
         fails.append("splattered_frost")
 
+    # ЖНМ-2005/04 Soft-Roof (`мягкая кровля`) Eave-Only Rule:
+    # Roofers only clear the eaves/cornices (`только свесы`) to avoid puncturing flat waterproofing membranes.
+    # Interior flat-roof snow or thin frost must NEVER trigger `violation_snow` when the eave band is cleared.
+    soft_eave_max_clean = float(feats.get("soft_eave_max_clean_frac", 0.0))
+    soft_bilateral_cleared = bool(feats.get("soft_bilateral_eave_apron_cleared", False))
+    soft_roi_eave_bare = (
+        has_roi
+        and roof_scale >= 60.0
+        and dome_in_snow < 0.20
+        and dark_break >= 0.65
+        and grad_med >= 18.0
+    )
+    soft_eaves_cleared = roof_type == "soft" and (
+        (not has_roi and (soft_eave_max_clean >= 0.37 or soft_bilateral_cleared)) or soft_roi_eave_bare
+    )
+    if soft_eaves_cleared:
+        fails.append("soft_roof_eaves_cleared")
+
     # Fuse neural probability (`stacked_p` & `beta_p`) with physical matte-dome evidence for calibrated confidence
     use_phase2_judge = bool(
         stacked_judge is not None and stacked_judge.loaded and stacked_judge.is_phase2_corn and stacked_p is not None
@@ -467,9 +486,10 @@ def decide_moscow_code_verdict(
 
     # When a trained Phase-2 token stacked judge is active and confident above its calibrated threshold,
     # allow it to rescue real thick snow that slipped below `insufficient_bank_or_eave_area` while preserving
-    # physical seam/frost guards.
+    # physical seam/frost guards (disabled on soft roofs where interior frost/snow is legal).
     if (
-        use_phase2_judge
+        roof_type != "soft"
+        and use_phase2_judge
         and stacked_p is not None
         and stacked_p >= stacked_judge.decision_threshold
         and not (visible_seams or frost_blotchy or translucent_green)
@@ -481,11 +501,20 @@ def decide_moscow_code_verdict(
     # Symmetrical Phase-2 calibrated-posterior veto: when the out-of-fold 768-D DINOv2 + geometry
     # judge predicts cleared below `cfg.phase2_snow_min_prob` (default 0.50 Bayes cutoff), do not
     # force `violation_snow` by clipping a low posterior up to 0.52 (icicles still trigger Rule 2).
+    unmistakable_dense_hard_snow = (
+        roof_type == "hard"
+        and feats["snow_frac"] >= 0.78
+        and feats["largest_blob_fill"] >= 0.70
+        and dome_in_snow >= 0.55
+        and stacked_p is not None
+        and stacked_p >= max(0.38, float(stacked_judge.decision_threshold))
+    )
     if (
         use_phase2_judge
         and stacked_p is not None
         and not fails
         and stacked_p < float(cfg.phase2_snow_min_prob)
+        and not unmistakable_dense_hard_snow
     ):
         if (
             not has_icicles
@@ -504,6 +533,8 @@ def decide_moscow_code_verdict(
         "mask_cleanliness_score": feats["mask_cleanliness_score"],
         "eave_edge_contact": feats["eave_edge_contact"],
         "eave_matte_fill": feats.get("eave_matte_fill", 0.0),
+        "soft_eave_max_clean_frac": soft_eave_max_clean,
+        "soft_bilateral_eave_apron_cleared": soft_bilateral_cleared,
         "matte_dome_in_snow": dome_in_snow,
         "dark_or_edge_break": dark_break,
         "snow_grad_med": grad_med,
@@ -524,6 +555,8 @@ def decide_moscow_code_verdict(
         title = viol_both_title if has_icicles else viol_snow_title
         if has_icicles:
             reason = "Обнаружен снежный покров на кровле и сосульки/наледь на свесах."
+        elif roof_type == "soft":
+            reason = "Обнаружен неочищенный снег на карнизных свесах мягкой кровли (ЖНМ-2005/04)."
         elif eave_hazard and feats["largest_blob_fill"] < cfg.min_per_roof_fill:
             reason = "Обнаружено опасное скопление снега у края/свеса кровли (ЖНМ-2005/04)."
         else:
@@ -560,7 +593,11 @@ def decide_moscow_code_verdict(
 
     # Both snow and icicles cleared: compute calibrated cleared posterior (honest uncertainty when heavy frost present)
     thin_frost_frac = float(feats.get("thin_frost_frac", 0.0))
-    if use_phase2_judge:
+    if soft_eaves_cleared:
+        eave_clean_score = 0.82 if soft_bilateral_cleared else max(0.37, soft_eave_max_clean)
+        frost_viol_p = float(np.clip(0.32 * (1.0 - eave_clean_score) + 0.05, 0.05, 0.28))
+        reason = "Свесы мягкой кровли очищены; снежный покров на внутренней плоскости допускается по ЖНМ-2005/04."
+    elif use_phase2_judge:
         frost_viol_p = float(np.clip(neural_p, 0.01, 0.48))
         reason = (
             "Просматриваются фальцевые рёбра и покрытие кровли (допустимый слой < 5 см по ЖНМ-2005/04)."

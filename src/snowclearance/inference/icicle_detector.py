@@ -171,9 +171,88 @@ def _detect_callout_ice_columns(
                 by1 = iy1 + int(np.percentile(ys_i, 3))
                 bx2 = ix1 + int(np.percentile(xs_i, 95)) + 1
                 by2 = iy1 + int(np.percentile(ys_i, 97)) + 1
+                ih_box = max(1, iy2 - iy1)
+                # Reject uniform-width continuous metal downspout pipes spanning top-to-bottom without taper or comb teeth
+                if not comb_hit and (by2 - by1) >= int(0.86 * ih_box):
+                    y_lo, y_hi = int(ys_i.min()), int(ys_i.max()) + 1
+                    r_widths = active_ice[y_lo:y_hi, :].sum(axis=1).astype(np.float32)
+                    if len(r_widths) >= 12:
+                        thirds = np.array_split(r_widths, 3)
+                        top_m, tip_m = float(thirds[0].mean()), float(thirds[2].mean())
+                        cv_w = float(r_widths.std()) / max(float(r_widths.mean()), 1.0)
+                        if tip_m > 0.78 * top_m and cv_w < 0.22:
+                            continue
                 if (bx2 - bx1) >= 4 and (by2 - by1) >= 10:
                     found.append([bx1, by1, bx2, by2])
     return found
+
+
+def _detect_street_cornice_icicles(
+    rgb: np.ndarray,
+    excluded: np.ndarray,
+) -> list[list[int]]:
+    """Detect hanging cornice icicle combs along sky-to-overhang boundaries on upward street views (`roof == 0%`)."""
+    h, w = rgb.shape[:2]
+    top_h = int(0.62 * h)
+    if top_h < 48 or w < 48:
+        return []
+    gray = cv2.cvtColor(rgb[:top_h], cv2.COLOR_RGB2GRAY)
+    excl = excluded[:top_h]
+    rf = rgb[:top_h].astype(np.int16)
+
+    grad5 = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, np.ones((5, 5), np.uint8))
+    sky = (~excl) & (gray >= 175) & (grad5 <= 12) & ((rf[..., 2] - rf[..., 0]) >= -12)
+    n_sk, l_sk, st_sk, _ = cv2.connectedComponentsWithStats(sky.astype(np.uint8))
+    sky_top = np.zeros_like(sky)
+    for i in range(1, n_sk):
+        if st_sk[i, cv2.CC_STAT_TOP] <= int(0.12 * h) and st_sk[i, cv2.CC_STAT_AREA] >= int(0.015 * h * w):
+            sky_top |= l_sk == i
+    if not sky_top.any():
+        return []
+
+    d_h = max(28, int(0.095 * h))
+    d_w = max(21, int(0.065 * w)) | 1
+    near_sky = cv2.dilate(sky_top.astype(np.uint8), np.ones((d_h, d_w), np.uint8), anchor=(d_w // 2, 4)) > 0
+    cornice_band = near_sky & (~sky_top) & (~excl)
+    if not cornice_band.any():
+        return []
+
+    gx = np.abs(cv2.Scharr(gray, cv2.CV_32F, 1, 0) / 16.0)
+    gy = np.abs(cv2.Scharr(gray, cv2.CV_32F, 0, 1) / 16.0)
+    cool = (np.ptp(rf, axis=2) <= 38) & ((rf[..., 0] - rf[..., 2]) <= 12)
+    hp_x = gray.astype(np.float32) - cv2.GaussianBlur(gray.astype(np.float32), (15, 1), 3.2)
+    spikes = cornice_band & cool & (gray >= 130) & (hp_x >= 14.0) & (gx >= 9.5) & (gx > 1.35 * (gy + 2.0))
+    if int(spikes.sum()) < 42:
+        return []
+
+    sky_touch_zone = (
+        cv2.dilate(sky_top.astype(np.uint8), np.ones((max(18, h // 28), d_w), np.uint8), anchor=(d_w // 2, 2)) > 0
+    )
+    grouped = cv2.morphologyEx(spikes.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((11, 15), np.uint8))
+    n, _, stats, _ = cv2.connectedComponentsWithStats(grouped)
+    boxes: list[list[int]] = []
+    for cid in range(1, n):
+        x, y, bw, bh, _ = map(int, stats[cid])
+        if bh < max(14, h // 55) or bw < 5:
+            continue
+        if not sky_touch_zone[y : y + bh, x : x + bw].any():
+            continue
+        # Require dark cornice/fascia overhang background (blocks overhead power-line gaps against bright sky)
+        if float(np.percentile(gray[y : y + bh, x : x + bw], 30)) > 125.0:
+            continue
+        sp_in = spikes[y : y + bh, x : x + bw]
+        if int(sp_in.sum()) < 42:
+            continue
+        n_sp, _, st_sp, _ = cv2.connectedComponentsWithStats(sp_in.astype(np.uint8))
+        tall_teeth = sum(
+            1
+            for k in range(1, n_sp)
+            if st_sp[k, cv2.CC_STAT_HEIGHT] >= max(10, h // 85)
+            and st_sp[k, cv2.CC_STAT_HEIGHT] >= 1.8 * max(1, st_sp[k, cv2.CC_STAT_WIDTH])
+        )
+        if tall_teeth >= 3 or (tall_teeth >= 2 and int(sp_in.sum()) >= 120):
+            boxes.append([x, y, x + bw, y + bh])
+    return boxes
 
 
 def extract_target_eave_strip_box(
@@ -231,11 +310,16 @@ def detect_icicles(
     """Return `(icicle_boxes_xyxy, search_region_found)` coupled to `target_building_box`."""
     h, w = roof.shape
     callouts = filter_callouts_to_target_building(callouts, target_building_box)
+    roof_frac = float(roof.mean()) if roof.size else 0.0
+    # Close-up on_roof worker photos look across flat/standing-seam roof sheets & vent pipes, not beneath facade eaves.
+    if viewpoint == "on_roof" and roof_frac >= 0.15 and not callouts:
+        return [], False
+
     depth = max(14, h // 5)
     below_eave = _lower_eave_search_band(roof, depth=depth, target_building_box=target_building_box)
 
     facade_cornice = np.zeros((h, w), dtype=bool)
-    if viewpoint == "bottom_up_deferred" and not roof.any():
+    if viewpoint == "bottom_up_deferred" and roof_frac < 0.005:
         gray_u8 = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
         sky_like = (gray_u8 >= 195) & (cv2.morphologyEx(gray_u8, cv2.MORPH_GRADIENT, np.ones((5, 5), np.uint8)) <= 8)
         facade_cornice[: int(0.60 * h), :] = ~sky_like[: int(0.60 * h), :]
@@ -292,7 +376,18 @@ def detect_icicles(
             ):
                 boxes.append(cb)
 
-    return boxes, bool(search.any())
+    cornice_searched = False
+    if roof_frac < 0.005 and not callouts and viewpoint in ("bottom_up_deferred", "junk_ood"):
+        cornice_boxes = _detect_street_cornice_icicles(rgb, excluded)
+        cornice_searched = bool(cornice_boxes)
+        for cb in cornice_boxes:
+            if not any(
+                max(0, min(cb[2], b[2]) - max(cb[0], b[0])) * max(0, min(cb[3], b[3]) - max(cb[1], b[1])) > 0
+                for b in boxes
+            ):
+                boxes.append(cb)
+
+    return boxes, bool(search.any() or cornice_searched)
 
 
 class NeuralEaveIcicleDetector:
@@ -379,6 +474,9 @@ class NeuralEaveIcicleDetector:
             return [], False
         strip = extract_target_eave_strip_box(h, w, roof, target_building_box, filtered_calls, viewpoint)
         if strip is None:
+            if roof_frac < 0.005 and not filtered_calls and viewpoint in ("bottom_up_deferred", "junk_ood"):
+                cboxes = _detect_street_cornice_icicles(rgb, excluded)
+                return cboxes, bool(cboxes)
             return [], False
 
         sx0, sy0, sx1, sy1 = strip

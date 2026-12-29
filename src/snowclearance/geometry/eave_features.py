@@ -463,6 +463,129 @@ def compute_target_roof_spatial_prior(
     return float(w_x * w_y * ledge_mult * w_callout), building_box
 
 
+def _compute_soft_roof_eave_metrics(
+    kept_roof_mask: np.ndarray,
+    snow_smooth: np.ndarray,
+    p_bg: np.ndarray,
+    p_clean: np.ndarray,
+    rel_lum: np.ndarray,
+    sat: np.ndarray,
+    rf: np.ndarray,
+    depth_hw: np.ndarray | None,
+    excl: np.ndarray,
+) -> dict:
+    """Evaluate ЖНМ-2005/04 soft-roof (`мягкая кровля`) outer eave clearance without chopping off grey metal aprons."""
+    h, w = kept_roof_mask.shape
+    if not kept_roof_mask.any():
+        return {
+            "soft_eave_clean_frac": 0.0,
+            "soft_lower_eave_clean_frac": 0.0,
+            "soft_eave_max_clean_frac": 0.0,
+            "soft_eave_snow_frac": 0.0,
+            "soft_bilateral_eave_apron_cleared": False,
+        }
+
+    q0 = np.clip(1.0 - p_bg, 0.0, 1.0)
+    r_scale = max(24.0, math.sqrt(float(kept_roof_mask.sum())))
+    ap_r = max(8, min(40, int(round(0.10 * r_scale))))
+    ap_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * ap_r + 1, 2 * ap_r + 1))
+    apron_ext = (cv2.dilate(kept_roof_mask.astype(np.uint8), ap_k) > 0) & (~excl) & (q0 >= 0.15)
+    n2, l2, _, _ = cv2.connectedComponentsWithStats(apron_ext.astype(np.uint8))
+    cid2 = int(np.median(l2[kept_roof_mask])) if n2 > 1 else 0
+    full_roof = (l2 == cid2) if cid2 > 0 else kept_roof_mask
+
+    c_clean = p_clean / np.maximum(q0, 1e-4)
+    er_w = max(8, min(32, int(round(0.085 * math.sqrt(float(max(int(full_roof.sum()), 1)))))))
+    er_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * er_w + 1, 2 * er_w + 1))
+    er = cv2.erode(full_roof.astype(np.uint8), er_k, borderType=cv2.BORDER_REPLICATE) > 0
+    eave_ring = full_roof & (~er)
+
+    # Exclude image-border crop margins so an interior snowfield clipped by the camera frame is not treated as an eave
+    mg = max(8, int(0.02 * min(h, w)))
+    eave_ring[:mg, :] = False
+    eave_ring[h - mg :, :] = False
+    eave_ring[:, :mg] = False
+    eave_ring[:, w - mg :] = False
+    if not eave_ring.any():
+        eave_ring = full_roof
+
+    eav_clean = float((c_clean[eave_ring] >= 0.48).mean())
+    eav_snow = float((snow_smooth & eave_ring).sum()) / float(max(int(eave_ring.sum()), 1))
+
+    cols = np.flatnonzero(full_roof.any(axis=0))
+    low_band = np.zeros_like(full_roof, dtype=bool)
+    for x in cols:
+        if x < mg or x >= w - mg:
+            continue
+        ys_x = np.flatnonzero(full_roof[:, x])
+        yb = int(ys_x[-1])
+        if yb < h - mg and (yb - int(ys_x[0])) >= int(1.5 * er_w):
+            low_band[max(int(ys_x[0]), yb - er_w) : yb + 1, x] = True
+    low_band &= full_roof
+    low_clean = float((c_clean[low_band] >= 0.48).mean()) if int(low_band.sum()) >= 80 else eav_clean
+
+    # Bilateral lateral-eave apron check for longitudinal gable-end views (where left & right sides are the eaves)
+    bilateral_cleared = False
+    ys_all, xs_all = np.nonzero(kept_roof_mask)
+    is_longitudinal_roof = (
+        float(kept_roof_mask.mean()) >= 0.22
+        and len(ys_all) > 0
+        and (int(ys_all.max()) - int(ys_all.min())) >= int(1.25 * max(1, int(xs_all.max()) - int(xs_all.min())))
+    )
+    comp_snow = kept_roof_mask & snow_smooth
+    if is_longitudinal_roof and comp_snow.any():
+        pad_s = cv2.copyMakeBorder(comp_snow.astype(np.uint8), 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+        cnts_s, _ = cv2.findContours(pad_s, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        solid_s = np.zeros((h, w), dtype=np.uint8)
+        for c in cnts_s:
+            cv2.drawContours(solid_s, [c - 1], -1, 1, thickness=-1)
+        ys_s = np.flatnonzero((solid_s > 0).any(axis=1))
+        if len(ys_s) >= int(0.32 * h):
+            fl_w = max(10, min(28, int(round(0.032 * w))))
+            left_ok, right_ok, valid_rows = 0, 0, 0
+            for y in ys_s:
+                if y < mg or y >= h - mg or excl[y].all():
+                    continue
+                xs = np.flatnonzero(solid_s[y] > 0)
+                if len(xs) < 12:
+                    continue
+                xl, xr = int(xs[0]), int(xs[-1])
+                if xl < fl_w + 4 or xr >= w - fl_w - 4:
+                    continue
+                valid_rows += 1
+                lx0, lx1 = xl - fl_w, xl - 2
+                rx0, rx1 = xr + 3, xr + fl_w + 1
+                l_grey = (
+                    (rel_lum[y, lx0:lx1] >= 0.30)
+                    & (rel_lum[y, lx0:lx1] <= 0.79)
+                    & (sat[y, lx0:lx1] <= 40.0)
+                    & ((rf[y, lx0:lx1, 0] - rf[y, lx0:lx1, 2]) <= 16)
+                )
+                r_grey = (
+                    (rel_lum[y, rx0:rx1] >= 0.30)
+                    & (rel_lum[y, rx0:rx1] <= 0.79)
+                    & (sat[y, rx0:rx1] <= 40.0)
+                    & ((rf[y, rx0:rx1, 0] - rf[y, rx0:rx1, 2]) <= 16)
+                )
+                if depth_hw is not None:
+                    l_grey &= np.abs(depth_hw[y, lx0:lx1] - float(depth_hw[y, xl])) <= 0.085
+                    r_grey &= np.abs(depth_hw[y, rx0:rx1] - float(depth_hw[y, xr])) <= 0.085
+                if float(l_grey.mean()) >= 0.35:
+                    left_ok += 1
+                if float(r_grey.mean()) >= 0.35:
+                    right_ok += 1
+            if valid_rows >= int(0.24 * h):
+                bilateral_cleared = (left_ok / valid_rows >= 0.45) and (right_ok / valid_rows >= 0.45)
+
+    return {
+        "soft_eave_clean_frac": round(eav_clean, 4),
+        "soft_lower_eave_clean_frac": round(low_clean, 4),
+        "soft_eave_max_clean_frac": round(max(eav_clean, low_clean), 4),
+        "soft_eave_snow_frac": round(eav_snow, 4),
+        "soft_bilateral_eave_apron_cleared": bool(bilateral_cleared),
+    }
+
+
 def extract_roof_and_eave_features(
     rgb: np.ndarray,
     probs: np.ndarray,
@@ -477,6 +600,7 @@ def extract_roof_and_eave_features(
     eave_prob: np.ndarray | None = None,
     callout_boxes: list[list[int]] | None = None,
     depth_map: np.ndarray | None = None,
+    roof_type: str = "hard",
 ) -> dict:
     h, w = rgb.shape[:2]
     frame_px = float(h * w)
@@ -508,7 +632,7 @@ def extract_roof_and_eave_features(
 
     roof_raw = valid & ((pred == 1) | (pred == 2)) & (p_bg <= cfg.max_roof_bg_prob)
     valid_px = max(int(valid.sum()), 1)
-    if not has_roi and float(roof_raw.sum()) / valid_px < 0.015:
+    if not has_roi and float(roof_raw.sum()) / valid_px < 0.018:
         roof_raw = valid & ((p_clean + p_snow) >= 0.45) & (p_bg <= 0.45)
         if float(roof_raw.sum()) / valid_px < 0.015 and (vp == "on_roof" or has_callouts):
             # Close-up on_roof / overcast callout fallback: relax bg cutoff while blocking smooth bright sky
@@ -687,7 +811,85 @@ def extract_roof_and_eave_features(
                 ambiguous_multi_roof = has_heavy_snow and has_clear_major
 
             kept_roof_mask = primary["comp_mask"]
-            best = primary
+            # Reunite sibling fragments of the SAME building roof split by bare tree branches or dormers
+            if vp != "on_roof" and n > 2 and int(kept_roof_mask.sum()) < int(0.045 * frame_px):
+                pys, pxs = np.nonzero(kept_roof_mask)
+                px0, py0, px1, py1 = int(pxs.min()), int(pys.min()), int(pxs.max()) + 1, int(pys.max()) + 1
+                p_cy = float(pys.mean())
+                p_d = primary.get("depth_med")
+                min_sib_px = max(32, int(0.0015 * frame_px))
+                max_h_gap_tight = max(36, int(0.11 * w))
+                max_h_gap_base = max(36, int(0.14 * w))
+                max_h_gap = max(48, int(0.24 * w)) if (depth_hw is not None and p_d is not None) else max_h_gap_base
+                max_v_diff = max(int(0.09 * h), int(0.85 * max(1, py1 - py0)))
+                sib_items: list[dict] = []
+                for scid in range(1, n):
+                    if scid == primary["cid"]:
+                        continue
+                    scomp = (labels == scid) & roof_raw
+                    s_px = int(scomp.sum())
+                    s_bg = float(p_bg[scomp].mean()) if s_px > 0 else 1.0
+                    if s_px < min_sib_px or s_bg > 0.46:
+                        continue
+                    sys, sxs = np.nonzero(scomp)
+                    sx0, sy0, sx1, sy1 = int(sxs.min()), int(sys.min()), int(sxs.max()) + 1, int(sys.max()) + 1
+                    if sy0 >= int(0.80 * h) and py0 < int(0.65 * h):
+                        continue
+                    sib_items.append({
+                        "mask": scomp,
+                        "bg": s_bg,
+                        "box": (sx0, sy0, sx1, sy1),
+                        "cy": float(sys.mean()),
+                        "depth": float(np.median(depth_hw[scomp])) if depth_hw is not None else None,
+                    })
+                merged = kept_roof_mask.copy()
+                added_sibling = False
+                used = [False] * len(sib_items)
+                # Iteratively attach closest aligned bay first (handles multi-dormer facades receding in depth)
+                for _ in range(len(sib_items)):
+                    progressed = False
+                    order = sorted(
+                        (i for i in range(len(sib_items)) if not used[i]),
+                        key=lambda i: max(0, max(px0, sib_items[i]["box"][0]) - min(px1, sib_items[i]["box"][2])),
+                    )
+                    for i in order:
+                        sx0, sy0, sx1, sy1 = sib_items[i]["box"]
+                        h_gap = max(0, max(px0, sx0) - min(px1, sx1))
+                        v_ov = min(py1, sy1) - max(py0, sy0)
+                        if h_gap > max_h_gap or v_ov < -int(0.03 * h) or abs(sib_items[i]["cy"] - p_cy) > max_v_diff:
+                            continue
+                        if depth_hw is not None and p_d is not None and sib_items[i]["depth"] is not None:
+                            min_h = max(1, min(py1 - py0, sy1 - sy0))
+                            same_roofline = (
+                                h_gap <= max_h_gap_tight
+                                and v_ov >= int(0.45 * min_h)
+                                and sib_items[i]["bg"] <= 0.20
+                            )
+                            if same_roofline:
+                                depth_tol = 0.34
+                            elif h_gap > max_h_gap_base:
+                                depth_tol = 0.08
+                            else:
+                                depth_tol = 0.10
+                            if abs(sib_items[i]["depth"] - float(p_d)) > depth_tol:
+                                continue
+                        merged |= sib_items[i]["mask"]
+                        px0, py0 = min(px0, sx0), min(py0, sy0)
+                        px1, py1 = max(px1, sx1), max(py1, sy1)
+                        used[i] = True
+                        added_sibling = True
+                        progressed = True
+                    if not progressed:
+                        break
+                if added_sibling:
+                    kept_roof_mask = merged
+                    best = _analyze_roof_component(
+                        kept_roof_mask, snow_smooth, rgb, gray, rel_lum, gmag, green_excess, sat, p_snow, cfg.seam_min_roof_scale_px
+                    )
+                else:
+                    best = primary
+            else:
+                best = primary
         else:
             best = _analyze_roof_component(
                 kept_roof_mask, snow_smooth, rgb, gray, rel_lum, gmag, green_excess, sat, p_snow, cfg.seam_min_roof_scale_px
@@ -703,6 +905,28 @@ def extract_roof_and_eave_features(
         )
     else:
         target_building_box_xyxy = None
+
+    soft_eave_info = (
+        _compute_soft_roof_eave_metrics(
+            kept_roof_mask=kept_roof_mask,
+            snow_smooth=snow_smooth,
+            p_bg=p_bg,
+            p_clean=p_clean,
+            rel_lum=rel_lum,
+            sat=sat,
+            rf=rf,
+            depth_hw=depth_hw,
+            excl=excl,
+        )
+        if (roof_type == "soft" and not has_roi and kept_roof_mask.any())
+        else {
+            "soft_eave_clean_frac": 0.0,
+            "soft_lower_eave_clean_frac": 0.0,
+            "soft_eave_max_clean_frac": 0.0,
+            "soft_eave_snow_frac": 0.0,
+            "soft_bilateral_eave_apron_cleared": False,
+        }
+    )
 
     roof_frac = float(kept_roof_mask.sum()) / max(int((~excl).sum()), 1)
     bg_out = (~excl) & (~roof_raw)
@@ -808,6 +1032,7 @@ def extract_roof_and_eave_features(
         "depth_isolated_bg_roofs": depth_isolated_bg_roofs,
         "target_roof_depth_med": target_roof_depth_med,
         "eave_depth_drop": eave_depth_drop,
+        **soft_eave_info,
         "roof_frac": roof_frac,
         "roof_area_pct": round(roof_frac * 100.0, 2),
         "roof_scale_px": best["roof_scale_px"],

@@ -320,7 +320,9 @@ def refine_4class_probs_with_roof_and_ground(
             if ground_prob.shape != (h, w)
             else ground_prob.astype(np.float32)
         )
-        veto = gp >= float(ground_veto_thresh)
+        # Never veto confident bare-metal / black-bitumen roof sheets (c_bare >= 0.48), which share
+        # planar dark-surface tokens with wet asphalt but can never trigger a false snow violation.
+        veto = (gp >= float(ground_veto_thresh)) & (c_bare < 0.48)
         if veto.any():
             vis_snow_before = (p_roof * (c_frost + c_heavy)) >= 0.5
             removed_frac = float((veto & vis_snow_before).mean())

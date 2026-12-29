@@ -526,6 +526,25 @@ class RoofCheckEngine:
 
         self.compiled = compiled
         self.req = compiled.create_infer_request()
+        self.zoom_compiled = None
+        self.zoom_req = None
+        self.zoom_input_size = 252
+        if self.cfg.zoom_model_xml and Path(self.cfg.zoom_model_xml).is_file():
+            try:
+                z_ov = core.read_model(str(self.cfg.zoom_model_xml))
+                for port in (z_ov.inputs[0], z_ov.outputs[0]):
+                    ps = port.partial_shape
+                    if ps.rank.is_static and len(ps) == 4 and ps[2].is_static and ps[3].is_static:
+                        zh, zw = int(ps[2].get_length()), int(ps[3].get_length())
+                        if zh == zw and zh in (252, 392, 518):
+                            self.zoom_input_size = zh
+                            break
+                z_ov.reshape({z_ov.inputs[0]: [1, 3, self.zoom_input_size, self.zoom_input_size]})
+                self.zoom_compiled = core.compile_model(z_ov, "CPU", base_props)
+                self.zoom_req = self.zoom_compiled.create_infer_request()
+            except Exception:
+                self.zoom_compiled = None
+                self.zoom_req = None
         dummy = np.zeros((1, 3, self.runtime_input_size, self.runtime_input_size), dtype=np.float32)
         with self._infer_lock:
             for _ in range(2):
@@ -586,6 +605,31 @@ class RoofCheckEngine:
             ]
         return parse_ov_outputs(outs)
 
+    def _run_zoom_crop(
+        self, crop_pil: Image.Image, prefer_full_res: bool = False
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if not prefer_full_res and self.zoom_req is not None:
+            z_sz = self.zoom_input_size
+            c_arr = np.asarray(crop_pil.resize((z_sz, z_sz), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+            c_inp = np.transpose((c_arr - MEAN) / STD, (2, 0, 1))[None, ...].copy()
+            with self._infer_lock:
+                z_outs = [
+                    np.asarray(v).copy()
+                    for v in self.zoom_req.infer({0: c_inp}, share_inputs=False, share_outputs=False).values()
+                ]
+            seg_z, gate_z, _, _, _, _ = parse_ov_outputs(z_outs)
+            return seg_z, gate_z
+        c_arr = (
+            np.asarray(
+                crop_pil.resize((self.runtime_input_size, self.runtime_input_size), Image.Resampling.BILINEAR),
+                dtype=np.float32,
+            )
+            / 255.0
+        )
+        c_inp = np.transpose((c_arr - MEAN) / STD, (2, 0, 1))[None, ...].copy()
+        seg_z, gate_z, _, _, _, _ = self._run_model(c_inp)
+        return seg_z, gate_z
+
     def inspect(
         self,
         raw_bytes: bytes,
@@ -626,15 +670,22 @@ class RoofCheckEngine:
         g_conf = float(g_probs[g_idx])
         if is_cctv and vp == "elevated_oblique":
             vp = "cctv_overlook"
+        elif (not is_cctv) and (h > int(1.15 * w)) and vp == "cctv_overlook":
+            # Fixed municipal CCTV cameras are landscape; portrait mobile inspector photos are never cctv_overlook
+            gp_mobile = g_probs.copy()
+            gp_mobile[BUCKETS.index("cctv_overlook")] = -1.0
+            m_idx = int(np.argmax(gp_mobile))
+            vp = BUCKETS[m_idx]
+            g_conf = float(g_probs[m_idx])
 
         t_depth = time.perf_counter()
         depth_map = None
         fused_roof_prob = None
         ground_prob = None
         if seg.shape[0] == 4 and patch_tokens is not None:
-            # Skip ground/parking-lot veto on confident close-up on_roof worker photos where flat
+            # Skip ground/parking-lot veto on close-up on_roof worker photos where flat
             # roof planes directly in front of the camera share depth-gradient geometry with pavement.
-            apply_ground_veto = self.ground_filter is not None and not (vp == "on_roof" and g_conf >= 0.70)
+            apply_ground_veto = self.ground_filter is not None and not (vp == "on_roof" and g_conf >= 0.42)
             ground_needs_depth = bool(
                 apply_ground_veto and getattr(self.ground_filter, "feature_dim", 1152) in (776, 1160)
             )
@@ -657,6 +708,11 @@ class RoofCheckEngine:
                     seg_probs_4c=seg_probs_raw,
                     patch_tokens=patch_tokens,
                 )
+                if vp == "on_roof" and g_conf >= 0.42:
+                    raw_roof_392 = cv2.resize(
+                        np.clip(1.0 - seg_probs_raw[0], 0.0, 1.0), (392, 392), interpolation=cv2.INTER_LINEAR
+                    )
+                    fused_roof_prob = np.maximum(fused_roof_prob, 0.88 * raw_roof_392).astype(np.float32)
             if apply_ground_veto and (not ground_needs_depth or depth_map is not None):
                 ground_prob = self.ground_filter.predict_ground_prob(
                     patch_tokens=patch_tokens,
@@ -665,7 +721,11 @@ class RoofCheckEngine:
                 )
         roof_verify_ms = (time.perf_counter() - t_depth) * 1000.0
 
-        zoom_info: dict = {"zoom_triggered": False, "zoom_verified_distant_snow": False}
+        zoom_info: dict = {
+            "zoom_triggered": False,
+            "zoom_verified_distant_snow": False,
+            "crown_zoom_rescued_roof": False,
+        }
         if (
             self.cfg.enable_conditional_zoom
             and seg.shape[0] == 4
@@ -678,19 +738,19 @@ class RoofCheckEngine:
                 if (s_min_z >= -1e-3 and s_max_z <= 1.0 + 1e-3 and abs(s_sum_z - 1.0) < 0.05)
                 else softmax(seg, axis=0).astype(np.float32)
             )
-            gv_mask_s1 = (
-                (ground_prob >= self.cfg.ground_veto_thresh)
-                if ground_prob is not None
-                else None
-            )
+            c_bare_s1 = np.clip(p4_s1[1] / np.maximum(1.0 - p4_s1[0], 1e-6), 0.0, 1.0)
+            if ground_prob is not None:
+                gp_s1 = (
+                    cv2.resize(ground_prob.astype(np.float32), (p4_s1.shape[2], p4_s1.shape[1]), interpolation=cv2.INTER_LINEAR)
+                    if ground_prob.shape != p4_s1.shape[1:]
+                    else ground_prob
+                )
+                gv_mask_s1 = (gp_s1 >= self.cfg.ground_veto_thresh) & (c_bare_s1 < 0.48)
+            else:
+                gv_mask_s1 = None
             roof_m_s1 = (1.0 - p4_s1[0]) >= 0.50
             if gv_mask_s1 is not None:
-                gv_rs = (
-                    cv2.resize(gv_mask_s1.astype(np.uint8), (p4_s1.shape[2], p4_s1.shape[1]), interpolation=cv2.INTER_NEAREST) > 0
-                    if gv_mask_s1.shape != roof_m_s1.shape
-                    else gv_mask_s1
-                )
-                roof_m_s1 = roof_m_s1 & (~gv_rs)
+                roof_m_s1 = roof_m_s1 & (~gv_mask_s1)
             roof_frac_s1 = float(roof_m_s1.mean())
             snow_m_s1 = roof_m_s1 & ((p4_s1[2] + p4_s1[3]) >= 0.40)
             mean_q2_s1 = (
@@ -704,10 +764,7 @@ class RoofCheckEngine:
             if trigger_zoom:
                 zbox = compute_context_padded_zoom_box(roof_m_s1, w, h)
                 if zbox is not None:
-                    crop_im = im.crop(zbox).resize((self.runtime_input_size, self.runtime_input_size), Image.Resampling.BILINEAR)
-                    crop_arr = np.asarray(crop_im, dtype=np.float32) / 255.0
-                    crop_inp = np.transpose((crop_arr - MEAN) / STD, (2, 0, 1))[None, ...].copy()
-                    seg_z, _, _, _, _, _ = self._run_model(crop_inp)
+                    seg_z, _ = self._run_zoom_crop(im.crop(zbox), prefer_full_res=False)
                     if seg_z.shape[0] == 4:
                         sz_min, sz_max = float(seg_z.min()), float(seg_z.max())
                         sz_sum = float(seg_z.sum(axis=0).mean())
@@ -716,7 +773,7 @@ class RoofCheckEngine:
                             if (sz_min >= -1e-3 and sz_max <= 1.0 + 1e-3 and abs(sz_sum - 1.0) < 0.05)
                             else softmax(seg_z, axis=0).astype(np.float32)
                         )
-                        seg, zoom_info = fuse_context_locked_zoom_probs(
+                        seg, z_inf = fuse_context_locked_zoom_probs(
                             probs4_s1=p4_s1,
                             probs4_crop=p4_crop,
                             crop_box_xyxy=zbox,
@@ -725,6 +782,94 @@ class RoofCheckEngine:
                             ground_veto_mask_s1=gv_mask_s1,
                             beta_max=self.cfg.zoom_beta_max,
                         )
+                        zoom_info.update(z_inf)
+
+            # Single-Building Crown-Zoom Rescue: when a head-on CCTV/oblique frame shows a foreshortened
+            # building crown (<1.8% Stage-1 roof support), inspect 2.1x central roofline crops at 392x392.
+            eff_s1_roof = (
+                float((fused_roof_prob >= 0.75).mean())
+                if fused_roof_prob is not None
+                else float(((1.0 - seg[0]) >= 0.75).mean())
+            )
+            if eff_s1_roof < self.cfg.min_roof_frac and roof_frac_s1 < 0.045:
+                side = max(64, min(int(round(0.48 * min(w, h))), w, h))
+                best_crop_rf = 0.0
+                best_p4_c: np.ndarray | None = None
+                best_cbox: tuple[int, int, int, int] | None = None
+                for yc_f, xc_f in (
+                    (0.38, 0.50),
+                    (0.56, 0.50),
+                    (0.74, 0.50),
+                    (0.38, 0.34),
+                    (0.38, 0.66),
+                    (0.74, 0.34),
+                    (0.74, 0.66),
+                ):
+                    cx0 = int(np.clip(round(xc_f * w - 0.5 * side), 0, max(0, w - side)))
+                    cy0 = int(np.clip(round(yc_f * h - 0.5 * side), top_bar_h, max(top_bar_h, h - side)))
+                    cx1, cy1 = min(w, cx0 + side), min(h, cy0 + side)
+                    if (cx1 - cx0) < 64 or (cy1 - cy0) < 64:
+                        continue
+                    seg_c, gate_c = self._run_zoom_crop(im.crop((cx0, cy0, cx1, cy1)), prefer_full_res=True)
+                    if seg_c.shape[0] != 4:
+                        continue
+                    gp_c = softmax(gate_c, axis=-1)
+                    if gp_c[BUCKETS.index("junk_ood")] >= 0.55 or gp_c[BUCKETS.index("bottom_up_deferred")] >= 0.45:
+                        continue
+                    sc_min, sc_max = float(seg_c.min()), float(seg_c.max())
+                    sc_sum = float(seg_c.sum(axis=0).mean())
+                    p4_c = (
+                        np.clip(seg_c, 0.0, 1.0).astype(np.float32)
+                        if (sc_min >= -1e-3 and sc_max <= 1.0 + 1e-3 and abs(sc_sum - 1.0) < 0.05)
+                        else softmax(seg_c, axis=0).astype(np.float32)
+                    )
+                    rf_c = float(((1.0 - p4_c[0]) >= 0.55).mean())
+                    if rf_c > best_crop_rf:
+                        best_crop_rf = rf_c
+                        best_p4_c = p4_c
+                        best_cbox = (cx0, cy0, cx1, cy1)
+                    if best_crop_rf >= 0.065:
+                        break
+                if best_p4_c is not None and best_cbox is not None and best_crop_rf >= 0.026:
+                    sh_s, sw_s = p4_s1.shape[1], p4_s1.shape[2]
+                    cx0, cy0, cx1, cy1 = best_cbox
+                    sx0 = int(np.clip(round(cx0 * sw_s / max(w, 1)), 0, sw_s - 1))
+                    sy0 = int(np.clip(round(cy0 * sh_s / max(h, 1)), 0, sh_s - 1))
+                    sx1 = int(np.clip(round(cx1 * sw_s / max(w, 1)), sx0 + 1, sw_s))
+                    sy1 = int(np.clip(round(cy1 * sh_s / max(h, 1)), sy0 + 1, sh_s))
+                    cw_s, ch_s = sx1 - sx0, sy1 - sy0
+                    seg_resc = p4_s1.copy()
+                    for c_i in range(4):
+                        c_patch = cv2.resize(best_p4_c[c_i], (cw_s, ch_s), interpolation=cv2.INTER_LINEAR)
+                        seg_resc[c_i, sy0:sy1, sx0:sx1] = c_patch
+                    if gv_mask_s1 is not None:
+                        gv_sub = gv_mask_s1[sy0:sy1, sx0:sx1]
+                        if gv_sub.any():
+                            seg_resc[0, sy0:sy1, sx0:sx1] = np.where(gv_sub, 0.98, seg_resc[0, sy0:sy1, sx0:sx1])
+                            for c_i in (1, 2, 3):
+                                seg_resc[c_i, sy0:sy1, sx0:sx1] = np.where(gv_sub, 0.02 / 3.0, seg_resc[c_i, sy0:sy1, sx0:sx1])
+                    seg_resc /= np.maximum(seg_resc.sum(axis=0, keepdims=True), 1e-6)
+                    resc_frame_frac = float(((1.0 - seg_resc[0]) >= 0.55).mean())
+                    if resc_frame_frac >= 0.0038:
+                        seg = seg_resc
+                        if fused_roof_prob is not None:
+                            fh, fw = fused_roof_prob.shape[:2]
+                            fx0 = int(np.clip(round(cx0 * fw / max(w, 1)), 0, fw - 1))
+                            fy0 = int(np.clip(round(cy0 * fh / max(h, 1)), 0, fh - 1))
+                            fx1 = int(np.clip(round(cx1 * fw / max(w, 1)), fx0 + 1, fw))
+                            fy1 = int(np.clip(round(cy1 * fh / max(h, 1)), fy0 + 1, fh))
+                            z_roof = cv2.resize(
+                                np.clip(1.0 - best_p4_c[0], 0.0, 1.0),
+                                (fx1 - fx0, fy1 - fy0),
+                                interpolation=cv2.INTER_LINEAR,
+                            )
+                            fused_roof_prob = fused_roof_prob.copy()
+                            fused_roof_prob[fy0:fy1, fx0:fx1] = np.maximum(
+                                fused_roof_prob[fy0:fy1, fx0:fx1], z_roof
+                            )
+                        zoom_info["zoom_triggered"] = True
+                        zoom_info["crown_zoom_rescued_roof"] = True
+                        zoom_info["zoom_box_xyxy"] = [int(cx0), int(cy0), int(cx1), int(cy1)]
 
         probs, frost_prob, is_4class_corn, ground_veto_removed_frac = _seg_to_probs_and_frost(
             seg,
@@ -786,9 +931,11 @@ class RoofCheckEngine:
             eave_prob=eave_prob,
             callout_boxes=roi_res["inspector_callout_boxes_xyxy"],
             depth_map=depth_map,
+            roof_type=roof_type,
         )
         feats["roof_verifier_active"] = fused_roof_prob is not None
         feats["zoom_verified_distant_snow"] = bool(zoom_info.get("zoom_verified_distant_snow", False))
+        feats["crown_zoom_rescued_roof"] = bool(zoom_info.get("crown_zoom_rescued_roof", False))
         feats["zoom_triggered"] = bool(zoom_info.get("zoom_triggered", False))
         temporal_luma_delta: float | None = None
         if camera_id and camera_id in self.camera_bare_luma and feats["roof_mask"].any():

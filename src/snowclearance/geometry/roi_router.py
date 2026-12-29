@@ -14,12 +14,18 @@ import numpy as np
 
 
 def apply_soft_eave_ring(roi_mask: np.ndarray, soft_eave_frac: float) -> np.ndarray:
+    total_px = int(roi_mask.sum())
+    if total_px <= 0:
+        return roi_mask
     k = max(5, int(round(min(roi_mask.shape) * soft_eave_frac)))
     inner = cv2.erode(
         roi_mask.astype(np.uint8),
         cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)),
         iterations=1,
     )
+    # If customer/inspector already outlined a narrow eave ribbon rather than the whole roof, do not hollow it out
+    if int((inner > 0).sum()) < int(0.28 * total_px):
+        return roi_mask
     ring = roi_mask & (inner == 0)
     return ring if ring.any() else roi_mask
 
@@ -89,8 +95,16 @@ def _detect_red_arrow_hint_boxes(
     existing_boxes: list[list[int]],
     h: int,
     w: int,
+    red_color: np.ndarray | None = None,
+    zone: np.ndarray | None = None,
 ) -> list[list[int]]:
     """Detect isolated pure-red inspector pointer arrows (asymmetric arrowheads) and emit icicle boxes at their tips."""
+    if red_color is not None:
+        active_red = red_color[zone] if (zone is not None and zone.any()) else red_color
+        # Red-brick / red-painted facades cover >10% of the viewport, whereas drawn ink strokes cover <3%
+        if active_red.size and float(active_red.mean()) > 0.10:
+            return []
+
     img_area = float(max(h * w, 1))
     rem = red_arrow_ink.astype(np.uint8).copy()
     for x1, y1, x2, y2 in existing_boxes:
@@ -118,6 +132,15 @@ def _detect_red_arrow_hint_boxes(
         if span < 26.0 or span > 0.35 * float(max(h, w)):
             continue
         comp = lbls == cid
+        if red_color is not None:
+            comp_u8 = comp.astype(np.uint8)
+            ext_outer = cv2.dilate(comp_u8, np.ones((27, 27), np.uint8)) > 0
+            ext_inner = cv2.dilate(comp_u8, np.ones((9, 9), np.uint8)) > 0
+            ext_ring = ext_outer & (~ext_inner)
+            if zone is not None:
+                ext_ring &= zone
+            if ext_ring.any() and float(red_color[ext_ring].mean()) > 0.15:
+                continue
         ys, xs = np.nonzero(comp)
         if len(xs) < 25:
             continue
@@ -172,6 +195,8 @@ def _classify_candidates_and_hints(
     red_arrow_ink: np.ndarray,
     h: int,
     w: int,
+    red_color: np.ndarray | None = None,
+    zone: np.ndarray | None = None,
 ) -> tuple[list[list[int]], list[tuple[float, dict]]]:
     callout_boxes: list[list[int]] = []
     roof_roi_cands: list[tuple[float, dict]] = []
@@ -223,11 +248,18 @@ def _classify_candidates_and_hints(
             callout_boxes.append(c["bbox"])
             continue
 
+        is_eave_strip_poly = (
+            not is_axis_box
+            and c["area_frac"] >= 0.0035
+            and (0.08 <= c["aspect"] <= 16.0)
+            and c["perim_cov"] >= 0.70
+            and (c["roof_in_roi"] >= 16 or (c["cname"] == "green" and c["is_hole"]))
+        )
         valid_customer_roi = (
             c["area_frac"] >= 0.013
             and (0.25 <= c["aspect"] <= 7.5)
             and (captures_roof or (not is_axis_box and c["is_hole"] and c["area_frac"] >= 0.013 and c["roof_in_roi"] >= 50))
-        )
+        ) or is_eave_strip_poly
         if valid_customer_roi:
             poly_bonus = 1.30 if not is_axis_box else 0.90
             hole_bonus = 1.15 if c["is_hole"] else 1.0
@@ -235,7 +267,9 @@ def _classify_candidates_and_hints(
             roof_roi_cands.append((score, c))
 
     if not roof_roi_cands:
-        arrow_hints = _detect_red_arrow_hint_boxes(red_arrow_ink, callout_boxes, h, w)
+        arrow_hints = _detect_red_arrow_hint_boxes(
+            red_arrow_ink, callout_boxes, h, w, red_color=red_color, zone=zone
+        )
         callout_boxes = _dedup_boxes(callout_boxes + arrow_hints)
     return callout_boxes, roof_roi_cands
 
@@ -295,6 +329,7 @@ def resolve_roi_and_callouts(
     if top_bar_h > 0:
         zone[: min(h, top_bar_h + 2), :] = False
     if ov_mask is not None:
+        zone &= ~ov_mask
         # Compute active non-sidebar viewport bounding box (handles PTZ UI frames like 6b737688)
         active = ~ov_mask
         ys_a, xs_a = np.nonzero(active)
@@ -307,16 +342,22 @@ def resolve_roi_and_callouts(
         active_box = (0, top_bar_h, w, h)
 
     # Pure chromatic excess (no gradient cutoff that shatters blurry 1-2px or flat-interior thick strokes;
-    # solid colored objects like shovels/PPE/brick walls are rejected by G-B hue & hollow-core checks below)
+    # solid colored objects like shovels/PPE/brick walls are rejected by G-B hue, hollow-core & exterior-ring checks)
     red_color = (R >= 125) & (R - np.maximum(G, B) >= 48) & ((G - B) <= 36) & ((B - G) <= 44)
     mag_color = ((np.minimum(R, B) - G) >= 34) & (R >= 105) & (B >= 105)
     cyan_color = ((np.minimum(G, B) - R) >= 36) & (B >= 110) & (G >= 98)
+    green_color = (G >= 140) & ((G - np.maximum(R, B)) >= 45)
 
     close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
     grow_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     candidates: list[dict] = []
 
-    for cname, raw_col in (("red", red_color), ("magenta", mag_color), ("cyan", cyan_color)):
+    for cname, raw_col in (
+        ("red", red_color),
+        ("magenta", mag_color),
+        ("cyan", cyan_color),
+        ("green", green_color),
+    ):
         st = raw_col & zone
         if int(st.sum()) < 45:
             continue
@@ -380,6 +421,14 @@ def resolve_roi_and_callouts(
             if core.any() and float(raw_col[core].mean()) > 0.06:
                 continue
 
+            # Exterior-ring check: windows, AC units, or downspouts embedded inside a solid painted/brick wall
+            # form non-colored holes whose outer surrounding wall is heavily saturated (`>0.22`), unlike thin ink strokes.
+            ext_outer = cv2.dilate(fill, np.ones((25, 25), np.uint8)) > 0
+            ext_inner = cv2.dilate(fill, np.ones((9, 9), np.uint8)) > 0
+            ext_ring = ext_outer & (~ext_inner) & zone
+            if ext_ring.any() and float(raw_col[ext_ring].mean()) > 0.22:
+                continue
+
             seen_bboxes.append(bbox)
             aspect = float(bw) / float(max(bh, 1))
             rect_ratio, axis_dev = _axis_aligned_rect_score(poly_area, poly_cnt, bw, bh)
@@ -414,7 +463,9 @@ def resolve_roi_and_callouts(
         if allow_arrow_hints
         else np.zeros((h, w), dtype=bool)
     )
-    callout_boxes, roof_roi_cands = _classify_candidates_and_hints(candidates, red_arrow_ink, h, w)
+    callout_boxes, roof_roi_cands = _classify_candidates_and_hints(
+        candidates, red_arrow_ink, h, w, red_color=red_color, zone=zone
+    )
 
     if not roof_roi_cands:
         return {
