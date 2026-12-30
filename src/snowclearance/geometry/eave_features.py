@@ -524,65 +524,92 @@ def _compute_soft_roof_eave_metrics(
     low_band &= full_roof
     low_clean = float((c_clean[low_band] >= 0.48).mean()) if int(low_band.sum()) >= 80 else eav_clean
 
-    # Bilateral lateral-eave apron check for longitudinal gable-end views (where left & right sides are the eaves)
+    # Outer cleared metal/parapet eave apron check directly outside `kept_roof_mask` (with depth continuity).
+    # Segmentation masks on flat soft roofs often hug only the bright interior snowfield and stop 10-25px short
+    # of the dark/cool-grey cleared metal eave apron. Check both bilateral outer flanks (any orientation with
+    # roof_frac >= 6%) and close-up single-eave strips (roof_frac >= 20% with partial inner bare/frost confirmation).
     bilateral_cleared = False
-    ys_all, xs_all = np.nonzero(kept_roof_mask)
-    is_longitudinal_roof = (
-        float(kept_roof_mask.mean()) >= 0.22
-        and len(ys_all) > 0
-        and (int(ys_all.max()) - int(ys_all.min())) >= int(1.25 * max(1, int(xs_all.max()) - int(xs_all.min())))
-    )
+    outer_single_eave_cleared = False
+    outer_bot_frac = 0.0
+    outer_left_frac = 0.0
+    outer_right_frac = 0.0
+    roof_frame_frac = float(kept_roof_mask.mean())
     comp_snow = kept_roof_mask & snow_smooth
-    if is_longitudinal_roof and comp_snow.any():
-        pad_s = cv2.copyMakeBorder(comp_snow.astype(np.uint8), 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
-        cnts_s, _ = cv2.findContours(pad_s, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        solid_s = np.zeros((h, w), dtype=np.uint8)
-        for c in cnts_s:
-            cv2.drawContours(solid_s, [c - 1], -1, 1, thickness=-1)
-        ys_s = np.flatnonzero((solid_s > 0).any(axis=1))
-        if len(ys_s) >= int(0.32 * h):
-            fl_w = max(10, min(28, int(round(0.032 * w))))
-            left_ok, right_ok, valid_rows = 0, 0, 0
-            for y in ys_s:
-                if y < mg or y >= h - mg or excl[y].all():
-                    continue
-                xs = np.flatnonzero(solid_s[y] > 0)
-                if len(xs) < 12:
-                    continue
-                xl, xr = int(xs[0]), int(xs[-1])
-                if xl < fl_w + 4 or xr >= w - fl_w - 4:
-                    continue
-                valid_rows += 1
-                lx0, lx1 = xl - fl_w, xl - 2
-                rx0, rx1 = xr + 3, xr + fl_w + 1
-                l_grey = (
-                    (rel_lum[y, lx0:lx1] >= 0.30)
-                    & (rel_lum[y, lx0:lx1] <= 0.79)
-                    & (sat[y, lx0:lx1] <= 40.0)
-                    & ((rf[y, lx0:lx1, 0] - rf[y, lx0:lx1, 2]) <= 16)
-                )
-                r_grey = (
-                    (rel_lum[y, rx0:rx1] >= 0.30)
-                    & (rel_lum[y, rx0:rx1] <= 0.79)
-                    & (sat[y, rx0:rx1] <= 40.0)
-                    & ((rf[y, rx0:rx1, 0] - rf[y, rx0:rx1, 2]) <= 16)
-                )
+    if roof_frame_frac >= 0.06 and comp_snow.any():
+        r_sc = max(24.0, math.sqrt(float(kept_roof_mask.sum())))
+        bw = max(8, min(26, int(round(0.065 * r_sc))))
+        metal_px = (
+            (rel_lum >= 0.22)
+            & (rel_lum <= 0.74)
+            & (sat <= 46.0)
+            & ((rf[..., 0] - rf[..., 2]) <= 18)
+            & ((rf[..., 2] - rf[..., 0]) <= 26)
+        )
+
+        # 1) Lateral left & right outer aprons (outside `kept_roof_mask`, matching boundary depth)
+        l_ok = r_ok = l_n = r_n = 0
+        for y in np.flatnonzero(kept_roof_mask.any(axis=1)):
+            if y < mg or y >= h - mg or excl[y].all():
+                continue
+            xs = np.flatnonzero(kept_roof_mask[y])
+            if len(xs) < 12:
+                continue
+            xl, xr = int(xs[0]), int(xs[-1])
+            if xl - bw - 2 >= mg:
+                l_n += 1
+                sl = metal_px[y, xl - bw - 2 : xl - 2]
                 if depth_hw is not None:
-                    l_grey &= np.abs(depth_hw[y, lx0:lx1] - float(depth_hw[y, xl])) <= 0.085
-                    r_grey &= np.abs(depth_hw[y, rx0:rx1] - float(depth_hw[y, xr])) <= 0.085
-                if float(l_grey.mean()) >= 0.35:
-                    left_ok += 1
-                if float(r_grey.mean()) >= 0.35:
-                    right_ok += 1
-            if valid_rows >= int(0.24 * h):
-                bilateral_cleared = (left_ok / valid_rows >= 0.45) and (right_ok / valid_rows >= 0.45)
+                    sl = sl & (np.abs(depth_hw[y, xl - bw - 2 : xl - 2] - float(depth_hw[y, xl])) <= 0.09)
+                if float(sl.mean()) >= 0.30:
+                    l_ok += 1
+            if xr + bw + 2 < w - mg:
+                r_n += 1
+                sr = metal_px[y, xr + 2 : xr + 2 + bw]
+                if depth_hw is not None:
+                    sr = sr & (np.abs(depth_hw[y, xr + 2 : xr + 2 + bw] - float(depth_hw[y, xr])) <= 0.09)
+                if float(sr.mean()) >= 0.30:
+                    r_ok += 1
+        if l_n >= 24:
+            outer_left_frac = l_ok / float(l_n)
+        if r_n >= 24:
+            outer_right_frac = r_ok / float(r_n)
+        if l_n >= 24 and r_n >= 24 and outer_left_frac >= 0.45 and outer_right_frac >= 0.45:
+            bilateral_cleared = True
+
+        # 2) Lower (front) outer apron below `kept_roof_mask` for close-up single-eave views
+        b_ok = b_n = 0
+        for x in np.flatnonzero(kept_roof_mask.any(axis=0)):
+            if x < mg or x >= w - mg:
+                continue
+            ys = np.flatnonzero(kept_roof_mask[:, x])
+            yb = int(ys[-1])
+            if yb + bw + 2 >= h - mg:
+                continue
+            b_n += 1
+            sb = metal_px[yb + 2 : yb + 2 + bw, x]
+            if depth_hw is not None:
+                sb = sb & (np.abs(depth_hw[yb + 2 : yb + 2 + bw, x] - float(depth_hw[yb, x])) <= 0.09)
+            if float(sb.mean()) >= 0.30:
+                b_ok += 1
+        if b_n >= 24:
+            outer_bot_frac = b_ok / float(b_n)
+
+        if (
+            roof_frame_frac >= 0.20
+            and max(eav_clean, low_clean) >= 0.20
+            and outer_bot_frac >= 0.78
+            and max(outer_left_frac, outer_right_frac) >= 0.52
+        ):
+            outer_single_eave_cleared = True
 
     return {
         "soft_eave_clean_frac": round(eav_clean, 4),
         "soft_lower_eave_clean_frac": round(low_clean, 4),
         "soft_eave_max_clean_frac": round(max(eav_clean, low_clean), 4),
         "soft_eave_snow_frac": round(eav_snow, 4),
-        "soft_bilateral_eave_apron_cleared": bool(bilateral_cleared),
+        "soft_bilateral_eave_apron_cleared": bool(bilateral_cleared or outer_single_eave_cleared),
+        "soft_outer_apron_bot_frac": round(outer_bot_frac, 4),
+        "soft_outer_apron_lr_max_frac": round(max(outer_left_frac, outer_right_frac), 4),
     }
 
 

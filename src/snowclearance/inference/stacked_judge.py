@@ -372,6 +372,16 @@ def decide_moscow_code_verdict(
             and feats["largest_blob_fill"] >= 0.20
             and float(feats.get("matte_dome_in_snow", 0.0)) >= 0.75
         )
+        or (
+            bool(feats.get("roof_verifier_active", False))
+            and vp in ("elevated_oblique", "cctv_overlook")
+            and feats["roof_frac"] >= 0.022
+            and feats["snow_frac"] >= 0.82
+            and feats["largest_blob_fill"] >= 0.45
+            and float(feats.get("matte_dome_in_snow", 0.0)) >= 0.35
+            and stacked_p is not None
+            and stacked_p >= 0.80
+        )
     )
     unmarked_tiny_occlusion = (
         not has_roi

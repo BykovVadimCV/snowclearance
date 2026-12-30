@@ -1012,3 +1012,116 @@ def test_icicle_false_positive_guards_and_street_cornice_detection():
     )
     assert searched_c is True and len(boxes_c) >= 1
 
+
+def test_soft_outer_apron_and_distant_heavy_snow_rescue(tmp_path: Path):
+    from snowclearance.geometry.eave_features import _compute_soft_roof_eave_metrics
+    from snowclearance.inference.stacked_judge import Phase1StackedJudge
+
+    # 1) Flat soft roof where segmentation tightly hugs white interior snow (~12% area)
+    #    while cool-grey cleared metal eave aprons sit 2..16px outside on both left and right at same depth
+    h, w = 240, 320
+    kept = np.zeros((h, w), dtype=bool)
+    kept[60:160, 100:220] = True
+    snow = kept.copy()
+    p_bg = np.where(kept, 0.05, 0.95).astype(np.float32)
+    p_clean = np.zeros((h, w), dtype=np.float32)
+    rgb = np.full((h, w, 3), 235, dtype=np.uint8)  # bright white snow everywhere by default
+    # Cleared cool-grey metal aprons immediately flanking left & right edges
+    rgb[55:165, 80:100] = (120, 124, 130)
+    rgb[55:165, 220:240] = (120, 124, 130)
+    rel_lum = (0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]).astype(np.float32) / 255.0
+    sat = np.zeros((h, w), dtype=np.float32)
+    depth = np.full((h, w), 0.55, dtype=np.float32)
+    m_cleared = _compute_soft_roof_eave_metrics(
+        kept_roof_mask=kept,
+        snow_smooth=snow,
+        p_bg=p_bg,
+        p_clean=p_clean,
+        rel_lum=rel_lum,
+        sat=sat,
+        rf=rgb.astype(np.int16),
+        depth_hw=depth,
+        excl=np.zeros((h, w), dtype=bool),
+    )
+    assert m_cleared["soft_bilateral_eave_apron_cleared"] is True
+
+    # If the flanking pixels are bright snow (not cleared metal), bilateral apron MUST remain False
+    rgb_snowy = np.full((h, w, 3), 235, dtype=np.uint8)
+    rel_lum_s = (0.299 * rgb_snowy[..., 0] + 0.587 * rgb_snowy[..., 1] + 0.114 * rgb_snowy[..., 2]).astype(np.float32) / 255.0
+    m_snowy = _compute_soft_roof_eave_metrics(
+        kept_roof_mask=kept,
+        snow_smooth=snow,
+        p_bg=p_bg,
+        p_clean=p_clean,
+        rel_lum=rel_lum_s,
+        sat=sat,
+        rf=rgb_snowy.astype(np.int16),
+        depth_hw=depth,
+        excl=np.zeros((h, w), dtype=bool),
+    )
+    assert m_snowy["soft_bilateral_eave_apron_cleared"] is False
+
+    # 2) Distant heavy-snow hard roof (2.8% area, 94% snow, dome=0.43, stacked_p>0.85) rescued from tiny_occlusion
+    jp = tmp_path / "dist_judge.json"
+    jp.write_text(
+        json.dumps(
+            {
+                "schema": "roofcheck_phase2_stacked_judge_v2",
+                "is_phase2_corn": True,
+                "decision_threshold": 0.50,
+                "tabular_feature_names": ["mean_snow_prob"],
+                "uses_roi_tokens": False,
+                "tab_scaler_mean": [0.0],
+                "tab_scaler_scale": [1.0],
+                "stack_logreg_coef": [5.0],
+                "stack_logreg_intercept": -2.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    judge = Phase1StackedJudge(jp)
+    v = decide_moscow_code_verdict(
+        vp="elevated_oblique",
+        gate_conf=0.99,
+        cls_sim=None,
+        cls_thresh=None,
+        override_roof_pct=5.0,
+        feats={
+            "roof_area_pct": 2.8,
+            "roof_frac": 0.028,
+            "raw_score": 0.90,
+            "has_roi": False,
+            "has_callouts": False,
+            "roof_verifier_active": True,
+            "largest_blob_fill": 0.55,
+            "largest_blob_frame_frac": 0.013,
+            "bridged_panel_fill": 0.55,
+            "eave_matte_fill": 0.36,
+            "matte_dome_on_roof": 0.38,
+            "matte_dome_in_snow": 0.43,
+            "dark_or_edge_break": 0.50,
+            "snow_grad_med": 10.6,
+            "roof_scale_px": 120.0,
+            "seam_observable": False,
+            "seam_algn_blk": 0.0,
+            "seam_r_global": 0.0,
+            "seam_radon_hp": 0.0,
+            "seam_fft_dir": 0.0,
+            "blob_median_green_excess": 0.0,
+            "snow_frac": 0.94,
+            "thin_frost_frac": 0.0,
+            "small_frags": 1,
+            "blob_dominance": 0.95,
+            "clean_gap_in_hull": 0.05,
+            "granulometry_05": 0.90,
+            "mask_cleanliness_score": 0.41,
+            "eave_edge_contact": 1.0,
+            "tabular_features": {"mean_snow_prob": 0.95},
+        },
+        beta_cal=Calibrator(None),
+        stacked_judge=judge,
+        icicle_boxes=[],
+        roof_type="hard",
+        cfg=Config(strict_binary=True),
+    )
+    assert v["code"] == "violation_snow"
