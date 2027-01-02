@@ -1125,3 +1125,134 @@ def test_soft_outer_apron_and_distant_heavy_snow_rescue(tmp_path: Path):
         cfg=Config(strict_binary=True),
     )
     assert v["code"] == "violation_snow"
+
+
+def test_round2_soft_roof_eave_geometry_and_night_guard(tmp_path: Path):
+    from snowclearance.geometry.eave_features import _compute_soft_roof_eave_metrics
+
+    # 1) Frame-clipped L-corner soft roof (right edge clipped by camera border; left & bottom outer aprons bare metal)
+    h, w = 240, 240
+    kept = np.zeros((h, w), dtype=bool)
+    kept[40:180, 70:238] = True  # right edge touches w-2 -> clipped
+    snow = kept.copy()
+    p_bg = np.where(kept, 0.05, 0.95).astype(np.float32)
+    p_clean = np.full((h, w), 0.02, dtype=np.float32)
+    rgb = np.full((h, w, 3), 235, dtype=np.uint8)
+    rgb[40:180, 45:68] = (122, 126, 130)  # left metal apron
+    rgb[182:205, 70:238] = (120, 124, 128)  # bottom metal apron
+    rel_lum = (0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]).astype(np.float32) / 255.0
+    m_lcorner = _compute_soft_roof_eave_metrics(
+        kept_roof_mask=kept,
+        snow_smooth=snow,
+        p_bg=p_bg,
+        p_clean=p_clean,
+        rel_lum=rel_lum,
+        sat=np.zeros((h, w), dtype=np.float32),
+        rf=rgb.astype(np.int16),
+        depth_hw=np.full((h, w), 0.5, dtype=np.float32),
+        excl=np.zeros((h, w), dtype=bool),
+    )
+    assert m_lcorner["soft_bilateral_eave_apron_cleared"] is True
+
+    # 2) Flat parapet interior on_roof (bottom-touching interior roof below open bright sky top 30%)
+    kept_p = np.zeros((h, w), dtype=bool)
+    kept_p[115:, :] = True
+    rgb_p = np.full((h, w, 3), 210, dtype=np.uint8)
+    rel_lum_p = (0.299 * rgb_p[..., 0] + 0.587 * rgb_p[..., 1] + 0.114 * rgb_p[..., 2]).astype(np.float32) / 255.0
+    m_parapet = _compute_soft_roof_eave_metrics(
+        kept_roof_mask=kept_p,
+        snow_smooth=kept_p,
+        p_bg=np.where(kept_p, 0.05, 0.95).astype(np.float32),
+        p_clean=np.full((h, w), 0.02, dtype=np.float32),
+        rel_lum=rel_lum_p,
+        sat=np.zeros((h, w), dtype=np.float32),
+        rf=rgb_p.astype(np.int16),
+        depth_hw=np.full((h, w), 0.5, dtype=np.float32),
+        excl=np.zeros((h, w), dtype=bool),
+    )
+    assert m_parapet["soft_flat_parapet_interior"] is True
+
+    # 3) Warm-lit night on_roof snow eave guard blocks both false soft auto-clear AND daytime phase2 posterior veto
+    rgb_night = np.full((h, w, 3), (105, 92, 72), dtype=np.uint8)  # dim warm sodium tint (lum~0.37, R-B=33)
+    kept_n = np.zeros((h, w), dtype=bool)
+    kept_n[70:190, 40:200] = True
+    m_night = _compute_soft_roof_eave_metrics(
+        kept_roof_mask=kept_n,
+        snow_smooth=kept_n,
+        p_bg=np.where(kept_n, 0.05, 0.95).astype(np.float32),
+        p_clean=np.where(kept_n, 0.85, 0.02).astype(np.float32),
+        rel_lum=np.full((h, w), 0.80, dtype=np.float32),
+        sat=np.full((h, w), 35.0, dtype=np.float32),
+        rf=rgb_night.astype(np.int16),
+        depth_hw=np.full((h, w), 0.5, dtype=np.float32),
+        excl=np.zeros((h, w), dtype=bool),
+    )
+    assert m_night["soft_night_warm_snow_eave"] is True
+
+    jp = tmp_path / "night_phase2_judge.json"
+    jp.write_text(
+        json.dumps(
+            {
+                "schema": "roofcheck_phase2_stacked_judge_v2",
+                "is_phase2_corn": True,
+                "decision_threshold": 0.50,
+                "tabular_feature_names": ["mean_snow_prob"],
+                "uses_roi_tokens": False,
+                "tab_scaler_mean": [0.0],
+                "tab_scaler_scale": [1.0],
+                "stack_logreg_coef": [1.0],
+                "stack_logreg_intercept": -1.0,  # stacked_p < 0.50 under OOD warm night lighting
+            }
+        ),
+        encoding="utf-8",
+    )
+    v_night = decide_moscow_code_verdict(
+        vp="on_roof",
+        gate_conf=0.95,
+        cls_sim=None,
+        cls_thresh=None,
+        override_roof_pct=5.0,
+        feats={
+            "roof_area_pct": 16.0,
+            "roof_frac": 0.16,
+            "raw_score": 0.85,
+            "has_roi": False,
+            "has_callouts": False,
+            "largest_blob_fill": 0.72,
+            "largest_blob_frame_frac": 0.12,
+            "bridged_panel_fill": 0.72,
+            "eave_matte_fill": 0.75,
+            "matte_dome_on_roof": 0.75,
+            "matte_dome_in_snow": 1.0,
+            "dark_or_edge_break": 0.05,
+            "snow_grad_med": 3.0,
+            "roof_scale_px": 220.0,
+            "seam_observable": False,
+            "seam_algn_blk": 0.0,
+            "seam_r_global": 0.0,
+            "seam_radon_hp": 0.0,
+            "seam_fft_dir": 0.0,
+            "blob_median_green_excess": 0.0,
+            "snow_frac": 0.75,
+            "thin_frost_frac": 0.0,
+            "small_frags": 1,
+            "blob_dominance": 0.95,
+            "clean_gap_in_hull": 0.02,
+            "granulometry_05": 0.80,
+            "mask_cleanliness_score": 0.95,
+            "eave_edge_contact": 1.0,
+            "soft_eave_max_clean_frac": 0.98,
+            "soft_bilateral_eave_apron_cleared": False,
+            "soft_flat_parapet_interior": False,
+            "soft_night_warm_snow_eave": True,
+            "tabular_features": {"mean_snow_prob": 0.50},
+        },
+        beta_cal=Calibrator(None),
+        stacked_judge=Phase1StackedJudge(jp),
+        icicle_boxes=[],
+        roof_type="soft",
+        cfg=Config(strict_binary=True),
+    )
+    assert v_night["code"] == "violation_snow"
+    assert v_night["diag"]["soft_night_snow_guard"] is True
+

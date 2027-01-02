@@ -469,7 +469,26 @@ def decide_moscow_code_verdict(
     # Roofers only clear the eaves/cornices (`только свесы`) to avoid puncturing flat waterproofing membranes.
     # Interior flat-roof snow or thin frost must NEVER trigger `violation_snow` when the eave band is cleared.
     soft_eave_max_clean = float(feats.get("soft_eave_max_clean_frac", 0.0))
+    soft_lateral_max_clean = float(feats.get("soft_lateral_eave_max_clean_frac", 0.0))
+    soft_outer_lr_max = float(feats.get("soft_outer_apron_lr_max_frac", 0.0))
     soft_bilateral_cleared = bool(feats.get("soft_bilateral_eave_apron_cleared", False))
+    soft_flat_parapet_interior = vp == "on_roof" and bool(feats.get("soft_flat_parapet_interior", False))
+    soft_lateral_eave_cleared = (
+        vp != "on_roof"
+        and soft_lateral_max_clean >= 0.55
+        and soft_eave_max_clean >= 0.18
+        and soft_outer_lr_max >= 0.30
+    )
+    # Warm sodium-vapor night lighting can cause RGB bare-roof logits to fire on dark night snow edges;
+    # do not auto-clear dense un-frosted matte snowpacks on close-up on_roof night eaves lacking an outer bare apron.
+    soft_night_snow_guard = (
+        roof_type == "soft"
+        and vp == "on_roof"
+        and feats["snow_frac"] >= 0.70
+        and float(feats.get("thin_frost_frac", 0.0)) <= 0.02
+        and dome_in_snow >= 0.95
+        and bool(feats.get("soft_night_warm_snow_eave", False))
+    )
     soft_roi_eave_bare = (
         has_roi
         and roof_scale >= 60.0
@@ -478,7 +497,17 @@ def decide_moscow_code_verdict(
         and grad_med >= 18.0
     )
     soft_eaves_cleared = roof_type == "soft" and (
-        (not has_roi and (soft_eave_max_clean >= 0.37 or soft_bilateral_cleared)) or soft_roi_eave_bare
+        (
+            not has_roi
+            and not soft_night_snow_guard
+            and (
+                soft_eave_max_clean >= 0.37
+                or soft_bilateral_cleared
+                or soft_lateral_eave_cleared
+                or soft_flat_parapet_interior
+            )
+        )
+        or soft_roi_eave_bare
     )
     if soft_eaves_cleared:
         fails.append("soft_roof_eaves_cleared")
@@ -525,6 +554,7 @@ def decide_moscow_code_verdict(
         and not fails
         and stacked_p < float(cfg.phase2_snow_min_prob)
         and not unmistakable_dense_hard_snow
+        and not soft_night_snow_guard
     ):
         if (
             not has_icicles
@@ -544,7 +574,10 @@ def decide_moscow_code_verdict(
         "eave_edge_contact": feats["eave_edge_contact"],
         "eave_matte_fill": feats.get("eave_matte_fill", 0.0),
         "soft_eave_max_clean_frac": soft_eave_max_clean,
+        "soft_lateral_eave_max_clean_frac": soft_lateral_max_clean,
         "soft_bilateral_eave_apron_cleared": soft_bilateral_cleared,
+        "soft_flat_parapet_interior": soft_flat_parapet_interior,
+        "soft_night_snow_guard": soft_night_snow_guard,
         "matte_dome_in_snow": dome_in_snow,
         "dark_or_edge_break": dark_break,
         "snow_grad_med": grad_med,
@@ -604,7 +637,11 @@ def decide_moscow_code_verdict(
     # Both snow and icicles cleared: compute calibrated cleared posterior (honest uncertainty when heavy frost present)
     thin_frost_frac = float(feats.get("thin_frost_frac", 0.0))
     if soft_eaves_cleared:
-        eave_clean_score = 0.82 if soft_bilateral_cleared else max(0.37, soft_eave_max_clean)
+        eave_clean_score = (
+            0.82
+            if (soft_bilateral_cleared or soft_flat_parapet_interior)
+            else max(0.37, soft_eave_max_clean, soft_lateral_max_clean if soft_lateral_eave_cleared else 0.0)
+        )
         frost_viol_p = float(np.clip(0.32 * (1.0 - eave_clean_score) + 0.05, 0.05, 0.28))
         reason = "Свесы мягкой кровли очищены; снежный покров на внутренней плоскости допускается по ЖНМ-2005/04."
     elif use_phase2_judge:

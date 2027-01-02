@@ -480,9 +480,14 @@ def _compute_soft_roof_eave_metrics(
         return {
             "soft_eave_clean_frac": 0.0,
             "soft_lower_eave_clean_frac": 0.0,
+            "soft_lateral_eave_max_clean_frac": 0.0,
             "soft_eave_max_clean_frac": 0.0,
             "soft_eave_snow_frac": 0.0,
             "soft_bilateral_eave_apron_cleared": False,
+            "soft_outer_apron_bot_frac": 0.0,
+            "soft_outer_apron_lr_max_frac": 0.0,
+            "soft_flat_parapet_interior": False,
+            "soft_night_warm_snow_eave": False,
         }
 
     q0 = np.clip(1.0 - p_bg, 0.0, 1.0)
@@ -524,12 +529,32 @@ def _compute_soft_roof_eave_metrics(
     low_band &= full_roof
     low_clean = float((c_clean[low_band] >= 0.48).mean()) if int(low_band.sum()) >= 80 else eav_clean
 
+    # Lateral (left & right) inner eave bands inside `full_roof` (excluding frame-clipped edges)
+    left_band = np.zeros_like(full_roof, dtype=bool)
+    right_band = np.zeros_like(full_roof, dtype=bool)
+    for y in np.flatnonzero(full_roof.any(axis=1)):
+        if y < mg or y >= h - mg:
+            continue
+        xs_y = np.flatnonzero(full_roof[y])
+        xl, xr = int(xs_y[0]), int(xs_y[-1])
+        if (xr - xl) >= int(1.5 * er_w):
+            if xl >= mg:
+                left_band[y, xl : min(xr + 1, xl + er_w + 1)] = True
+            if xr < w - mg:
+                right_band[y, max(xl, xr - er_w) : xr + 1] = True
+    left_band &= full_roof
+    right_band &= full_roof
+    left_clean = float((c_clean[left_band] >= 0.48).mean()) if int(left_band.sum()) >= 80 else 0.0
+    right_clean = float((c_clean[right_band] >= 0.48).mean()) if int(right_band.sum()) >= 80 else 0.0
+    lateral_max_clean = max(left_clean, right_clean)
+
     # Outer cleared metal/parapet eave apron check directly outside `kept_roof_mask` (with depth continuity).
     # Segmentation masks on flat soft roofs often hug only the bright interior snowfield and stop 10-25px short
-    # of the dark/cool-grey cleared metal eave apron. Check both bilateral outer flanks (any orientation with
-    # roof_frac >= 6%) and close-up single-eave strips (roof_frac >= 20% with partial inner bare/frost confirmation).
+    # of the dark/cool-grey cleared metal eave apron. Check bilateral outer flanks, frame-clipped L-corner aprons
+    # (one lateral edge clipped by the camera frame + visible side & bottom aprons), and close-up single-eave views.
     bilateral_cleared = False
     outer_single_eave_cleared = False
+    outer_l_corner_cleared = False
     outer_bot_frac = 0.0
     outer_left_frac = 0.0
     outer_right_frac = 0.0
@@ -547,13 +572,14 @@ def _compute_soft_roof_eave_metrics(
         )
 
         # 1) Lateral left & right outer aprons (outside `kept_roof_mask`, matching boundary depth)
-        l_ok = r_ok = l_n = r_n = 0
+        l_ok = r_ok = l_n = r_n = row_n = 0
         for y in np.flatnonzero(kept_roof_mask.any(axis=1)):
             if y < mg or y >= h - mg or excl[y].all():
                 continue
             xs = np.flatnonzero(kept_roof_mask[y])
             if len(xs) < 12:
                 continue
+            row_n += 1
             xl, xr = int(xs[0]), int(xs[-1])
             if xl - bw - 2 >= mg:
                 l_n += 1
@@ -576,7 +602,7 @@ def _compute_soft_roof_eave_metrics(
         if l_n >= 24 and r_n >= 24 and outer_left_frac >= 0.45 and outer_right_frac >= 0.45:
             bilateral_cleared = True
 
-        # 2) Lower (front) outer apron below `kept_roof_mask` for close-up single-eave views
+        # 2) Lower (front) outer apron below `kept_roof_mask` for close-up single-eave & L-corner views
         b_ok = b_n = 0
         for x in np.flatnonzero(kept_roof_mask.any(axis=0)):
             if x < mg or x >= w - mg:
@@ -596,20 +622,63 @@ def _compute_soft_roof_eave_metrics(
 
         if (
             roof_frame_frac >= 0.20
-            and max(eav_clean, low_clean) >= 0.20
-            and outer_bot_frac >= 0.78
-            and max(outer_left_frac, outer_right_frac) >= 0.52
+            and max(eav_clean, low_clean) >= 0.22
+            and outer_bot_frac >= 0.68
+            and max(outer_left_frac, outer_right_frac) >= 0.42
         ):
             outer_single_eave_cleared = True
+
+        # 3) Frame-clipped L-corner flat roof (one lateral edge exits frame for >=50% of roof height;
+        # both visible unclipped side apron and bottom front apron are cleared cool-grey metal)
+        left_clipped = (l_n < 24) or (row_n >= 24 and (l_n / float(row_n)) < 0.50)
+        right_clipped = (r_n < 24) or (row_n >= 24 and (r_n / float(row_n)) < 0.50)
+        one_side_clipped = left_clipped ^ right_clipped
+        unclipped_side_frac = outer_right_frac if left_clipped else outer_left_frac
+        if (
+            roof_frame_frac >= 0.12
+            and one_side_clipped
+            and b_n >= 24
+            and outer_bot_frac >= 0.85
+            and unclipped_side_frac >= 0.50
+        ):
+            outer_l_corner_cleared = True
+
+    # 4) Raw illumination & open-sky horizon checks (using unnormalized `rf`, NOT percentile-scaled `rel_lum`)
+    raw_gray_f = 0.299 * rf[..., 0].astype(np.float32) + 0.587 * rf[..., 1].astype(np.float32) + 0.114 * rf[..., 2].astype(np.float32)
+    raw_gray_u8 = np.clip(raw_gray_f, 0.0, 255.0).astype(np.uint8)
+    top_h = max(1, int(0.30 * h))
+    grad5_top = cv2.morphologyEx(raw_gray_u8[:top_h, :], cv2.MORPH_GRADIENT, np.ones((5, 5), np.uint8))
+    sky_top30_frac = float(((raw_gray_u8[:top_h, :] >= 155) & (grad5_top <= 14)).mean())
+
+    ys_k = np.flatnonzero(kept_roof_mask.any(axis=1))
+    bottom_touch = bool(len(ys_k) > 0 and int(ys_k[-1]) >= h - mg - 2)
+    roof_top_y_frac = float(int(ys_k[0])) / float(max(h, 1)) if len(ys_k) > 0 else 0.0
+    soft_flat_parapet_interior = bool(
+        roof_frame_frac >= 0.25 and bottom_touch and roof_top_y_frac >= 0.35 and sky_top30_frac >= 0.70
+    )
+
+    raw_img_lum_med = float(np.median(raw_gray_f)) / 255.0
+    raw_roof_rb_mean = float(np.mean((rf[..., 0] - rf[..., 2])[kept_roof_mask]))
+    soft_night_warm_snow_eave = bool(
+        raw_img_lum_med <= 0.48
+        and raw_roof_rb_mean >= 12.0
+        and sky_top30_frac <= 0.15
+        and max(outer_left_frac, outer_right_frac) <= 0.30
+    )
 
     return {
         "soft_eave_clean_frac": round(eav_clean, 4),
         "soft_lower_eave_clean_frac": round(low_clean, 4),
+        "soft_lateral_eave_max_clean_frac": round(lateral_max_clean, 4),
         "soft_eave_max_clean_frac": round(max(eav_clean, low_clean), 4),
         "soft_eave_snow_frac": round(eav_snow, 4),
-        "soft_bilateral_eave_apron_cleared": bool(bilateral_cleared or outer_single_eave_cleared),
+        "soft_bilateral_eave_apron_cleared": bool(
+            bilateral_cleared or outer_single_eave_cleared or outer_l_corner_cleared
+        ),
         "soft_outer_apron_bot_frac": round(outer_bot_frac, 4),
         "soft_outer_apron_lr_max_frac": round(max(outer_left_frac, outer_right_frac), 4),
+        "soft_flat_parapet_interior": soft_flat_parapet_interior,
+        "soft_night_warm_snow_eave": soft_night_warm_snow_eave,
     }
 
 
@@ -949,9 +1018,14 @@ def extract_roof_and_eave_features(
         else {
             "soft_eave_clean_frac": 0.0,
             "soft_lower_eave_clean_frac": 0.0,
+            "soft_lateral_eave_max_clean_frac": 0.0,
             "soft_eave_max_clean_frac": 0.0,
             "soft_eave_snow_frac": 0.0,
             "soft_bilateral_eave_apron_cleared": False,
+            "soft_outer_apron_bot_frac": 0.0,
+            "soft_outer_apron_lr_max_frac": 0.0,
+            "soft_flat_parapet_interior": False,
+            "soft_night_warm_snow_eave": False,
         }
     )
 
