@@ -1256,3 +1256,84 @@ def test_round2_soft_roof_eave_geometry_and_night_guard(tmp_path: Path):
     assert v_night["code"] == "violation_snow"
     assert v_night["diag"]["soft_night_snow_guard"] is True
 
+
+def test_track04_v3_vlm_icicle_pipeline_and_notebook(tmp_path: Path):
+    import ast
+    from snowclearance.training.icicle_trainer import (
+        build_vlm_verified_icicle_records,
+        calibrate_icicle_thresholds,
+        synthesize_icicle_curtain_on_eave,
+    )
+
+    # 1) Create synthetic crop + mask files and verify VLM cross-filtering converts GDINO FPs -> Hard Negatives
+    crop_p = tmp_path / "c.jpg"
+    mask_pos_p = tmp_path / "m_pos.png"
+    mask_neg_p = tmp_path / "m_neg.png"
+    img = np.full((120, 240, 3), 130, dtype=np.uint8)
+    img[:36, :] = 210  # bright sky above horizontal cornice edge at y=36
+    Image.fromarray(img).save(crop_p)
+    m_pos = np.zeros((120, 240), dtype=np.uint8)
+    m_pos[36:75, 100:115] = 255
+    Image.fromarray(m_pos).save(mask_pos_p)
+    Image.fromarray(np.zeros((120, 240), dtype=np.uint8)).save(mask_neg_p)
+
+    crop_records = [
+        {"id": "real_ice", "crop_path": str(crop_p), "mask_path": str(mask_pos_p), "has_icicle": True, "dhash": "0000000000000001"},
+        {"id": "pipe_fp", "crop_path": str(crop_p), "mask_path": str(mask_pos_p), "has_icicle": True, "dhash": "00000000000000f0"},
+        {"id": "clean_eave", "crop_path": str(crop_p), "mask_path": str(mask_neg_p), "has_icicle": False, "dhash": "000000000000ff00"},
+        {"id": "unverified_pos", "crop_path": str(crop_p), "mask_path": str(mask_pos_p), "has_icicle": True, "dhash": "0000000000ff0000"},
+        {"id": "holdout_leak", "crop_path": str(crop_p), "mask_path": str(mask_pos_p), "has_icicle": True, "dhash": "ffffffffffffffff"},
+    ]
+    vlm_records = [
+        {"id": "real_ice", "triage_model": "Qwen/Qwen3-VL-8B-Instruct", "has_icicles": True, "hazard_score": 0.90},
+        {"id": "pipe_fp", "triage_model": "Qwen/Qwen3-VL-8B-Instruct", "has_icicles": False, "hazard_score": 0.05, "hard_negative_type": "bare_drainpipe"},
+        {"id": "clean_eave", "triage_model": "Qwen/Qwen3-VL-8B-Instruct", "has_icicles": False, "hazard_score": 0.02, "hard_negative_type": "clean_gutter"},
+        {"id": "holdout_leak", "triage_model": "Qwen/Qwen3-VL-8B-Instruct", "has_icicles": True, "hazard_score": 0.95},
+    ]
+    clean, stats = build_vlm_verified_icicle_records(
+        crop_records=crop_records,
+        vlm_records=vlm_records,
+        forbidden_hashes=[int("ffffffffffffffff", 16)],
+        max_hamming=10,
+    )
+    by_id = {r["id"]: r for r in clean}
+    assert stats["vlm_verified_pos"] == 1
+    assert stats["gdino_false_pos_hard_neg"] == 1
+    assert stats["vlm_verified_neg"] == 1
+    assert stats["quarantined_ambiguous_or_unverified"] == 1
+    assert stats["holdout_excluded"] == 1
+    assert by_id["real_ice"]["has_icicle"] is True and by_id["real_ice"]["force_zero_mask"] is False
+    assert by_id["pipe_fp"]["has_icicle"] is False and by_id["pipe_fp"]["hard_negative"] is True and by_id["pipe_fp"]["force_zero_mask"] is True
+    assert "unverified_pos" not in by_id and "holdout_leak" not in by_id
+
+    # 2) Eave-anchored synthesizer creates valid mask on cornice crop
+    syn_rgb, syn_m = synthesize_icicle_curtain_on_eave(img, np.random.default_rng(7))
+    assert syn_rgb.shape == img.shape and syn_m.shape == img.shape[:2]
+    assert int(syn_m.sum()) >= 48
+
+    # 3) OOF threshold calibration enforces FPR <= 0.03 while separating positives from negatives
+    val_probs = [np.full((28, 56), 0.85, dtype=np.float32) for _ in range(10)] + [
+        np.full((28, 56), 0.25, dtype=np.float32) for _ in range(40)
+    ]
+    val_pres = [0.88] * 10 + [0.30] * 40
+    val_gt = [True] * 10 + [False] * 40
+    cal = calibrate_icicle_thresholds(val_probs, val_pres, val_gt, max_fpr=0.03, min_box_area=36)
+    assert cal["val_fpr"] <= 0.03
+    assert cal["val_f1"] >= 0.95
+
+    # 4) Track 04 v3 notebook structural & syntax checks
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "RoofCheck_Retrain_04_v3_Icicle_VLM_Clean_SegNet.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_sources = ["".join(c.get("source", [])) for c in nb["cells"] if c.get("cell_type") == "code"]
+    assert len(code_sources) >= 6
+    for src in code_sources:
+        ast.parse(src)
+    full_src = "\n".join(code_sources)
+    assert 'Path("/content/snowclearance_repo")' in full_src
+    assert 'Path("/content/snowclearance")' not in full_src
+    assert "build_vlm_verified_icicle_records" in full_src
+    assert "calibrate_icicle_thresholds" in full_src
+    assert "measure_icicle_int8_fp16_drift" in full_src
+    assert "scan_source_tree" in full_src
+
+

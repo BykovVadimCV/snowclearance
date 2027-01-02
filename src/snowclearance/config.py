@@ -72,15 +72,25 @@ def _default_stacked_judge_path() -> Path | None:
     return _repo_root() / "configs/phase1_stacked_judge.json"
 
 
+def _default_icicle_model_path() -> Path | None:
+    raw = os.getenv("ROOFCHECK_ICICLE_MODEL_XML")
+    if raw:
+        return Path(raw)
+    for rel in ("icicle_eave_v3_int8.xml", "icicle_eave_v3.xml", "icicle_eave_v1_int8.xml"):
+        cp = Path("/models") / rel
+        if cp.is_file():
+            return cp
+        lp = _repo_root() / "models" / rel
+        if lp.is_file():
+            return lp
+    return None
+
+
 @dataclass(frozen=True)
 class Config:
     # Model & Calibration Artifacts (supports 6-output v8/v8.1/v8.2/v9 4-class CORN IRs OR legacy 2..4-output v6 IRs)
     model_xml: Path = _default_model_path()
-    icicle_model_xml: Path | None = _optional_default_path(
-        "ROOFCHECK_ICICLE_MODEL_XML",
-        "/models/icicle_eave_v1_int8.xml",
-        "models/icicle_eave_v1_int8.xml",
-    )
+    icicle_model_xml: Path | None = _default_icicle_model_path()
     depth_model_path: Path | None = _optional_default_path(
         "ROOFCHECK_DEPTH_MODEL_PATH",
         "/models/depth_anything_v2_small.onnx",

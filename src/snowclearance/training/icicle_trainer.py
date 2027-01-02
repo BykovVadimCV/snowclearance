@@ -18,11 +18,28 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
 from PIL import Image
-from torch.utils.data import DataLoader, Dataset
+
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from torch.utils.data import DataLoader, Dataset
+    from .dataset import IMAGENET_MEAN, IMAGENET_STD
+    from .models_dpt_corn import ConvBNAct, HighResRGBSkipStem, ResConvBlock
+    _BASE_MODULE = nn.Module
+    _BASE_DATASET = Dataset
+except ImportError:  # pragma: no cover - CPU-only OpenVINO server without PyTorch
+    torch = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+    DataLoader = None  # type: ignore[assignment]
+    Dataset = None  # type: ignore[assignment]
+    IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+    IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    ConvBNAct = HighResRGBSkipStem = ResConvBlock = None  # type: ignore[assignment]
+    _BASE_MODULE = object
+    _BASE_DATASET = object
 
 from ..diagnostics.split import assign as assign_building_split
 from ..geometry.roi_router import resolve_roi_and_callouts
@@ -32,15 +49,13 @@ from ..inference.icicle_detector import (
     filter_callouts_to_target_building,
 )
 from ..preprocessing.overlays import detect_overlay_mask
-from .auto_annotate import load_clean_rgb, load_jsonl
-from .dataset import IMAGENET_MEAN, IMAGENET_STD
+from .auto_annotate import is_near_holdout, load_clean_rgb, load_jsonl
 from .export_openvino import SELECTIVE_INT8_FP32_OPS, _sha256
-from .models_dpt_corn import ConvBNAct, HighResRGBSkipStem, ResConvBlock
 
 EAVE_CROP_WH = (560, 280)  # (W, H) both divisible by 14 -> 40x20 DINOv2 patches
 
 
-class EaveIcicleSegNet(nn.Module):
+class EaveIcicleSegNet(_BASE_MODULE):  # type: ignore[misc]
     """DINOv2-S/14 + DPT + 1/2-res RGB skip icicle segmentation network on eave crops (`280x560`)."""
 
     def __init__(
@@ -141,7 +156,7 @@ class EaveIcicleSegNet(nn.Module):
         return {"seg_logits": seg_logits, "presence_logit": presence_logit}
 
 
-class ExportableEaveIcicleWrapper(nn.Module):
+class ExportableEaveIcicleWrapper(_BASE_MODULE):  # type: ignore[misc]
     """Static OpenVINO wrapper outputting `(seg_probs, presence_logit)`."""
 
     def __init__(self, core: EaveIcicleSegNet):
@@ -153,36 +168,104 @@ class ExportableEaveIcicleWrapper(nn.Module):
         return torch.sigmoid(out["seg_logits"].float()), out["presence_logit"].float()
 
 
+def _estimate_eave_anchor_y(crop_rgb: np.ndarray, rng: np.random.Generator) -> int:
+    """Locate the strongest horizontal cornice/eave transition in the upper half of an eave crop."""
+    h, w = crop_rgb.shape[:2]
+    y_lo = max(4, int(0.12 * h))
+    y_hi = max(y_lo + 8, int(0.50 * h))
+    gray = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    row_energy = gy[y_lo:y_hi, int(0.08 * w) : max(int(0.08 * w) + 1, int(0.92 * w))].mean(axis=1)
+    if row_energy.size > 0 and float(row_energy.max()) >= 8.0:
+        # Pick randomly among top-3 horizontal edge rows so synthesis adapts to multi-tier eaves/gutters
+        top_k = np.argsort(row_energy)[-min(3, len(row_energy)) :]
+        best_y = y_lo + int(rng.choice(top_k))
+        return int(np.clip(best_y + int(rng.integers(-3, 4)), y_lo, y_hi))
+    return int(rng.uniform(0.16, 0.36) * h)
+
+
 def synthesize_icicle_curtain_on_eave(
     crop_rgb: np.ndarray,
     rng: np.random.Generator,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Synthesize translucent fluted icicle curtains and frozen downspout columns along an eave crop."""
+    """Synthesize eave-anchored translucent fluted icicle curtains & cornice fringes with local lighting."""
     h, w = crop_rgb.shape[:2]
     out = crop_rgb.astype(np.float32)
     ice_layer = np.zeros((h, w, 3), dtype=np.float32)
     alpha_map = np.zeros((h, w), dtype=np.float32)
+    shadow_map = np.zeros((h, w), dtype=np.float32)
     mask_u8 = np.zeros((h, w), dtype=np.uint8)
 
-    y_anchor = int(rng.uniform(0.14, 0.36) * h)
-    n_clusters = int(rng.integers(1, 3))
+    # Match local illumination & white balance (cool overcast vs warm sodium dusk)
+    p90_rgb = np.percentile(out.reshape(-1, 3), 90, axis=0)
+    scene_lum = float(np.clip(np.mean(p90_rgb), 115.0, 240.0))
+    warm_bias = float(np.clip(p90_rgb[0] - p90_rgb[2], -18.0, 28.0))
+
+    y_anchor = _estimate_eave_anchor_y(crop_rgb, rng)
+    mode = str(rng.choice(["comb", "curtain", "sparse"]))
+    n_clusters = int(rng.integers(1, 3)) if mode != "curtain" else 1
+
     for _ in range(n_clusters):
-        cx0 = int(rng.uniform(0.12, 0.65) * w)
-        span_w = int(rng.uniform(0.14, 0.35) * w)
-        n_teeth = int(rng.integers(4, 13))
-        dx = max(4, span_w // max(n_teeth, 1))
+        if mode == "curtain":
+            cx0 = int(rng.uniform(0.06, 0.40) * w)
+            span_w = int(rng.uniform(0.28, 0.58) * w)
+            n_teeth = int(rng.integers(10, 26))
+        elif mode == "sparse":
+            cx0 = int(rng.uniform(0.12, 0.72) * w)
+            span_w = int(rng.uniform(0.10, 0.28) * w)
+            n_teeth = int(rng.integers(3, 8))
+        else:
+            cx0 = int(rng.uniform(0.10, 0.62) * w)
+            span_w = int(rng.uniform(0.16, 0.38) * w)
+            n_teeth = int(rng.integers(5, 15))
+
+        dx = max(3, span_w // max(n_teeth, 1))
+        slope = float(rng.uniform(-0.08, 0.08))
+        env_center = 0.5 * float(max(1, n_teeth - 1))
+        env_sigma = max(1.5, 0.42 * float(n_teeth))
+
+        # Continuous frozen cornice lip for curtain mode
+        if mode == "curtain":
+            lip_h = max(3, int(rng.uniform(0.025, 0.055) * h))
+            x_end = min(w - 2, cx0 + span_w)
+            y_end = int(np.clip(y_anchor + slope * (x_end - cx0), 4, h - 12))
+            lip_pts = np.array(
+                [[cx0, y_anchor], [x_end, y_end], [x_end, min(h - 3, y_end + lip_h)], [cx0, min(h - 3, y_anchor + lip_h)]],
+                dtype=np.int32,
+            )
+            lip_m = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(lip_m, [lip_pts], 1)
+            mask_u8 |= lip_m
+            lip_b = lip_m > 0
+            lip_col = np.clip(
+                np.array([scene_lum - 6.0 + 0.35 * warm_bias, scene_lum, scene_lum + 8.0 - 0.35 * warm_bias], dtype=np.float32),
+                70.0,
+                250.0,
+            )
+            ice_layer[lip_b] = lip_col
+            alpha_map[lip_b] = np.maximum(alpha_map[lip_b], float(rng.uniform(0.55, 0.80)))
+
         for j in range(n_teeth):
             tx = min(w - 4, max(4, cx0 + j * dx + int(rng.integers(-2, 3))))
-            top_half = int(rng.integers(3, 8))
-            tip_len = int(rng.uniform(0.16, 0.56) * h)
-            y_tip = min(h - 3, y_anchor + tip_len)
-            if y_tip - y_anchor < 12:
+            ya = int(np.clip(y_anchor + slope * (tx - cx0), 3, h - 14))
+            top_half = int(rng.integers(2, 6)) if mode == "sparse" else int(rng.integers(3, 8))
+            env = 0.55 + 0.45 * math.exp(-0.5 * ((j - env_center) / env_sigma) ** 2)
+            base_frac = rng.uniform(0.11, 0.30) if mode == "sparse" else rng.uniform(0.16, 0.54)
+            tip_len = int(base_frac * env * h)
+            y_tip = min(h - 3, ya + tip_len)
+            if y_tip - ya < 10:
                 continue
+
+            lean = int(rng.integers(-2, 3))
+            mid_y = ya + int(0.52 * (y_tip - ya))
+            mid_half = max(1, int(round(0.45 * top_half)))
             pts = np.array(
                 [
-                    [max(0, tx - top_half), y_anchor],
-                    [min(w - 1, tx + top_half), y_anchor],
-                    [tx + int(rng.integers(-1, 2)), y_tip],
+                    [max(0, tx - top_half), ya],
+                    [min(w - 1, tx + top_half), ya],
+                    [min(w - 1, tx + mid_half + lean // 2), mid_y],
+                    [min(w - 1, max(0, tx + lean)), y_tip],
+                    [max(0, tx - mid_half + lean // 2), mid_y],
                 ],
                 dtype=np.int32,
             )
@@ -190,22 +273,50 @@ def synthesize_icicle_curtain_on_eave(
             cv2.fillPoly(tooth_m, [pts], 1)
             mask_u8 |= tooth_m
 
-            # Cool specular ice core + darker vertical fluting highlight
-            shade = float(rng.uniform(175.0, 232.0))
-            col = np.array([shade - 8.0, shade, min(250.0, shade + 12.0)], dtype=np.float32)
-            flute_col = col * 0.72
+            # Subtle cast shadow shifted 2px right/down onto the facade behind the icicle
+            sh_pts = pts + np.array([[2, 2]], dtype=np.int32)
+            sh_pts[:, 0] = np.clip(sh_pts[:, 0], 0, w - 1)
+            sh_pts[:, 1] = np.clip(sh_pts[:, 1], 0, h - 1)
+            sh_m = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(sh_m, [sh_pts], 1)
+            shadow_map[(sh_m > 0) & (tooth_m == 0)] = np.maximum(
+                shadow_map[(sh_m > 0) & (tooth_m == 0)],
+                float(rng.uniform(0.14, 0.28)),
+            )
+
+            shade = float(np.clip(scene_lum * rng.uniform(0.82, 1.08), 105.0, 242.0))
+            col = np.clip(
+                np.array([shade - 6.0 + 0.40 * warm_bias, shade, shade + 10.0 - 0.35 * warm_bias], dtype=np.float32),
+                65.0,
+                252.0,
+            )
+            spec_col = np.clip(col * 1.12, 0.0, 255.0)
+            flute_col = col * 0.68
             tm_b = tooth_m > 0
             ice_layer[tm_b] = col
-            # Internal vertical ridge highlight
-            cv2.line(ice_layer, (tx, y_anchor + 1), (tx, max(y_anchor + 2, y_tip - 3)), tuple(flute_col.tolist()), 1)
-            alpha_map[tm_b] = float(rng.uniform(0.62, 0.90))
+            # Specular core + dark refraction flute edge
+            cv2.line(ice_layer, (max(0, tx - 1), ya + 1), (max(0, tx + lean - 1), max(ya + 2, y_tip - 2)), tuple(spec_col.tolist()), 1)
+            cv2.line(ice_layer, (min(w - 1, tx + 1), ya + 1), (min(w - 1, tx + lean + 1), max(ya + 2, y_tip - 3)), tuple(flute_col.tolist()), 1)
+            alpha_map[tm_b] = np.maximum(alpha_map[tm_b], float(rng.uniform(0.54, 0.86)))
 
-    if int(mask_u8.sum()) < 80:
+    if int(mask_u8.sum()) < 48:
         return crop_rgb, np.zeros((h, w), dtype=np.uint8)
 
-    alpha_blur = cv2.GaussianBlur(alpha_map, (3, 3), 0.7)[..., None]
-    out_rgb = np.clip(out * (1.0 - alpha_blur) + ice_layer * alpha_blur, 0.0, 255.0).astype(np.uint8)
-    return out_rgb, (mask_u8 > 0).astype(np.uint8)
+    shadow_blur = cv2.GaussianBlur(shadow_map, (5, 5), 1.1)[..., None]
+    base_shadowed = out * (1.0 - shadow_blur)
+    alpha_blur = cv2.GaussianBlur(alpha_map, (3, 3), 0.75)[..., None]
+    blended = np.clip(base_shadowed * (1.0 - alpha_blur) + ice_layer * alpha_blur, 0.0, 255.0).astype(np.uint8)
+
+    # Match real camera JPEG compression artifacts so the network cannot shortcut on sharp synthetic edges
+    if rng.random() < 0.65:
+        q = int(rng.integers(68, 92))
+        ok, enc = cv2.imencode(".jpg", cv2.cvtColor(blended, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), q])
+        if ok:
+            dec = cv2.imdecode(enc, cv2.IMREAD_COLOR)
+            if dec is not None:
+                blended = cv2.cvtColor(dec, cv2.COLOR_BGR2RGB)
+
+    return blended, (mask_u8 > 0).astype(np.uint8)
 
 
 def _refine_boxes_to_eave_mask(
@@ -422,7 +533,7 @@ def mine_icicle_eave_dataset(
     return manifest_path
 
 
-class _EaveIcicleDataset(Dataset):
+class _EaveIcicleDataset(_BASE_DATASET):  # type: ignore[misc]
     def __init__(self, records: list[dict], train: bool = True, seed: int = 42):
         self.records = records
         self.train = train
@@ -545,11 +656,276 @@ def train_eave_icicle_net(
     return best_path
 
 
+def build_vlm_verified_icicle_records(
+    crop_records: list[dict],
+    vlm_records: list[dict],
+    forbidden_hashes: list[int] | None = None,
+    max_hamming: int = 10,
+    pos_vlm_thresh: float = 0.50,
+    neg_vlm_thresh: float = 0.20,
+    include_untriaged_empty_neg: bool = False,
+) -> tuple[list[dict], dict]:
+    """Cross-filter eave crop records against Apache-2.0 VLM image-level triage to eliminate poisoned pseudo-labels.
+
+    Rules:
+      - `vlm_verified_pos`: VLM confirms icicle/cornice-ice/frozen-pipe (`hazard_score >= pos_vlm_thresh` or flag True)
+        AND crop has a positive mask -> retained as high-confidence real positive (`sample_weight=3.0`).
+      - `gdino_false_pos_hard_neg`: Grounding DINO / v2 manifest previously fired (`has_icicle=True`), BUT VLM confirms
+        no icicles (`hazard_score <= neg_vlm_thresh` and all ice flags False) -> converted to a gold-standard Hard
+        Negative (`has_icicle=False`, `force_zero_mask=True`, `hard_negative=True`, `sample_weight=2.5`).
+      - `vlm_verified_neg`: VLM confirms clean (`hazard_score <= neg_vlm_thresh`) and mask empty -> clean negative
+        (`sample_weight=1.0`, eligible for online eave-anchored synthesis).
+      - Ambiguous (`neg_vlm_thresh < hazard_score < pos_vlm_thresh`) or unverified Grounding DINO positives are
+        quarantined (dropped) so bare drainpipes & mullions never poison positive supervision.
+    """
+    vlm_by_id: dict[str, dict] = {}
+    for vr in vlm_records:
+        rid = str(vr.get("id") or "")
+        if not rid:
+            continue
+        # Prefer records that actually carry VLM triage scores (`triage_model` or `parse_ok`)
+        if vr.get("triage_model") or vr.get("parse_ok") or ("hazard_score" in vr and vr.get("hazard_score") is not None):
+            vlm_by_id[rid] = vr
+
+    clean: list[dict] = []
+    stats = {
+        "input_crops": len(crop_records),
+        "holdout_excluded": 0,
+        "missing_files": 0,
+        "vlm_verified_pos": 0,
+        "vlm_pos_no_mask_skipped": 0,
+        "gdino_false_pos_hard_neg": 0,
+        "vlm_verified_neg": 0,
+        "untriaged_empty_neg": 0,
+        "quarantined_ambiguous_or_unverified": 0,
+    }
+
+    for r in crop_records:
+        cp = Path(str(r.get("crop_path", "")))
+        mp = Path(str(r.get("mask_path", "")))
+        if not (cp.is_file() and mp.is_file()):
+            stats["missing_files"] += 1
+            continue
+
+        rid = str(r.get("id") or "")
+        vr = vlm_by_id.get(rid)
+        dh = str((vr or {}).get("dhash") or r.get("dhash") or "")
+        if forbidden_hashes and dh and is_near_holdout(dh, forbidden_hashes, max_hamming=max_hamming):
+            stats["holdout_excluded"] += 1
+            continue
+
+        raw_pos = bool(r.get("has_icicle", False))
+        if vr is None:
+            if (not raw_pos) and include_untriaged_empty_neg:
+                clean.append(
+                    {
+                        **r,
+                        "has_icicle": False,
+                        "hard_negative": False,
+                        "force_zero_mask": True,
+                        "label_tier": "untriaged_empty_neg",
+                        "sample_weight": 0.75,
+                    }
+                )
+                stats["untriaged_empty_neg"] += 1
+            else:
+                stats["quarantined_ambiguous_or_unverified"] += 1
+            continue
+
+        vlm_flag = bool(vr.get("has_icicles")) or bool(vr.get("has_cornice_ice")) or bool(vr.get("has_frozen_pipe"))
+        hz = float(vr.get("hazard_score") if vr.get("hazard_score") is not None else (0.85 if vlm_flag else 0.0))
+        hn_type = str(vr.get("hard_negative_type") or "none").lower()
+
+        if vlm_flag or hz >= float(pos_vlm_thresh):
+            if raw_pos:
+                clean.append(
+                    {
+                        **r,
+                        "has_icicle": True,
+                        "hard_negative": False,
+                        "force_zero_mask": False,
+                        "label_tier": "vlm_verified_pos",
+                        "vlm_hazard_score": round(hz, 4),
+                        "sample_weight": 3.0,
+                    }
+                )
+                stats["vlm_verified_pos"] += 1
+            else:
+                stats["vlm_pos_no_mask_skipped"] += 1
+        elif (not vlm_flag) and hz <= float(neg_vlm_thresh):
+            if raw_pos:
+                clean.append(
+                    {
+                        **r,
+                        "has_icicle": False,
+                        "hard_negative": True,
+                        "force_zero_mask": True,
+                        "label_tier": "gdino_false_pos_hard_neg",
+                        "hard_negative_type": hn_type,
+                        "vlm_hazard_score": round(hz, 4),
+                        "sample_weight": 2.5,
+                    }
+                )
+                stats["gdino_false_pos_hard_neg"] += 1
+            else:
+                is_hn = hn_type in ("bare_drainpipe", "window_mullions", "bright_corner")
+                clean.append(
+                    {
+                        **r,
+                        "has_icicle": False,
+                        "hard_negative": is_hn,
+                        "force_zero_mask": True,
+                        "label_tier": "vlm_verified_neg",
+                        "hard_negative_type": hn_type,
+                        "vlm_hazard_score": round(hz, 4),
+                        "sample_weight": 1.3 if is_hn else 1.0,
+                    }
+                )
+                stats["vlm_verified_neg"] += 1
+        else:
+            stats["quarantined_ambiguous_or_unverified"] += 1
+
+    return clean, stats
+
+
+def calibrate_icicle_thresholds(
+    val_seg_probs: list[np.ndarray],
+    val_pres_probs: list[float],
+    val_gt_pos: list[bool],
+    max_fpr: float = 0.03,
+    min_box_area: int = 36,
+) -> dict:
+    """Select `(presence_thresh, prob_thresh, min_peak_prob)` on OOF validation maximizing F1 at `FPR <= max_fpr`."""
+    if not val_seg_probs:
+        return {
+            "presence_thresh": 0.55,
+            "prob_thresh": 0.50,
+            "min_peak_prob": 0.62,
+            "min_box_area": int(min_box_area),
+            "val_f1": 0.0,
+            "val_precision": 0.0,
+            "val_recall": 0.0,
+            "val_fpr": 0.0,
+        }
+
+    gt = np.asarray(val_gt_pos, dtype=bool)
+    pres = np.asarray(val_pres_probs, dtype=np.float32)
+    peaks = np.asarray([float(p.max()) if p.size else 0.0 for p in val_seg_probs], dtype=np.float32)
+
+    # Precompute active pixel counts for each candidate pixel threshold
+    prob_grid = (0.45, 0.50, 0.55, 0.60, 0.65)
+    areas_by_p = {
+        pt: np.asarray([int((p >= pt).sum()) for p in val_seg_probs], dtype=np.int32)
+        for pt in prob_grid
+    }
+    pres_grid = (0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75)
+    peak_grid = (0.55, 0.62, 0.68, 0.74, 0.80)
+
+    n_neg = max(int((~gt).sum()), 1)
+    best_feasible: tuple[float, float, dict] | None = None
+    best_fallback: tuple[float, float, dict] | None = None
+
+    for pt in prob_grid:
+        areas = areas_by_p[pt]
+        for prs in pres_grid:
+            for pk in peak_grid:
+                if pk < pt:
+                    continue
+                pred = (pres >= prs) & (peaks >= pk) & (areas >= int(min_box_area))
+                tp = int((pred & gt).sum())
+                fp = int((pred & (~gt)).sum())
+                fn = int(((~pred) & gt).sum())
+                fpr = fp / float(n_neg)
+                prec = tp / float(max(tp + fp, 1))
+                rec = tp / float(max(tp + fn, 1))
+                f1 = (2.0 * tp) / float(max(2 * tp + fp + fn, 1))
+                cand = {
+                    "presence_thresh": round(float(prs), 3),
+                    "prob_thresh": round(float(pt), 3),
+                    "min_peak_prob": round(float(pk), 3),
+                    "min_box_area": int(min_box_area),
+                    "val_f1": round(f1, 4),
+                    "val_precision": round(prec, 4),
+                    "val_recall": round(rec, 4),
+                    "val_fpr": round(fpr, 4),
+                    "val_tp": tp,
+                    "val_fp": fp,
+                    "val_fn": fn,
+                }
+                key = (f1, prec)
+                if fpr <= float(max_fpr):
+                    if best_feasible is None or key > (best_feasible[0], best_feasible[1]):
+                        best_feasible = (f1, prec, cand)
+                fb_key = (-fpr, f1)
+                if best_fallback is None or fb_key > (best_fallback[0], best_fallback[1]):
+                    best_fallback = (-fpr, f1, cand)
+
+    chosen = best_feasible[2] if best_feasible is not None else best_fallback[2]  # type: ignore[index]
+    return chosen
+
+
+def measure_icicle_int8_fp16_drift(
+    fp16_xml: Path,
+    int8_xml: Path,
+    calib_crops: list[np.ndarray],
+    prob_thresh: float = 0.50,
+    presence_thresh: float = 0.55,
+) -> dict:
+    """Measure probability & binary-decision drift between FP16 and NNCF INT8 `EaveIcicleSegNet` IRs."""
+    import openvino as ov
+
+    core = ov.Core()
+    in_w, in_h = EAVE_CROP_WH
+
+    def _compile(xml_p: Path):
+        m = core.read_model(str(xml_p))
+        m.reshape({m.inputs[0]: [1, 3, in_h, in_w]})
+        return core.compile_model(m, "CPU", {"INFERENCE_NUM_THREADS": 4, "PERFORMANCE_HINT": "LATENCY"}).create_infer_request()
+
+    req_fp16 = _compile(Path(fp16_xml))
+    req_int8 = _compile(Path(int8_xml))
+
+    def _run(req, inp):
+        outs = [np.asarray(v).copy() for v in req.infer({0: inp}, share_inputs=False, share_outputs=False).values()]
+        seg = next(a for a in outs if a.ndim == 4)[0, 0].astype(np.float32)
+        if float(seg.min()) < 0.0 or float(seg.max()) > 1.0:
+            seg = 1.0 / (1.0 + np.exp(-np.clip(seg, -40.0, 40.0)))
+        pres_arr = next((a for a in outs if a.size == 1), None)
+        if pres_arr is not None:
+            pv = float(pres_arr.ravel()[0])
+            pres = float(1.0 / (1.0 + np.exp(-max(-40.0, min(40.0, pv))))) if (pv < 0.0 or pv > 1.0) else pv
+        else:
+            pres = float(seg.max()) if seg.size else 0.0
+        return seg, pres
+
+    pres_l1s: list[float] = []
+    seg_l1s: list[float] = []
+    agree = 0
+    for inp in calib_crops:
+        s16, p16 = _run(req_fp16, inp)
+        s8, p8 = _run(req_int8, inp)
+        pres_l1s.append(abs(p16 - p8))
+        seg_l1s.append(float(np.abs(s16 - s8).mean()))
+        d16 = (p16 >= presence_thresh) and (int((s16 >= prob_thresh).sum()) >= 36)
+        d8 = (p8 >= presence_thresh) and (int((s8 >= prob_thresh).sum()) >= 36)
+        if d16 == d8:
+            agree += 1
+    n = max(len(calib_crops), 1)
+    return {
+        "n_samples": len(calib_crops),
+        "presence_mean_l1": round(float(np.mean(pres_l1s)) if pres_l1s else 0.0, 5),
+        "presence_max_l1": round(float(np.max(pres_l1s)) if pres_l1s else 0.0, 5),
+        "seg_mean_l1": round(float(np.mean(seg_l1s)) if seg_l1s else 0.0, 5),
+        "binary_agreement": round(agree / float(n), 4),
+    }
+
+
 def export_eave_icicle_openvino(
     model: EaveIcicleSegNet,
     calib_crops: list[np.ndarray],
     out_dir: Path,
     model_stem: str = "icicle_eave_v1",
+    calibration: dict | None = None,
 ) -> dict:
     """Export `EaveIcicleSegNet` to Selective Mixed-Precision NNCF INT8 OpenVINO IR (`280x560`)."""
     import nncf
@@ -592,12 +968,15 @@ def export_eave_icicle_openvino(
 
     cal_ds = nncf.Dataset(calib_crops, lambda x: x)
     mt = getattr(nncf.ModelType, "TRANSFORMER", getattr(nncf.ModelType, "Transformer", None))
-    q_kwargs = dict(
+    q_kwargs: dict = dict(
         model_type=mt,
         target_device=nncf.TargetDevice.CPU,
         subset_size=len(calib_crops),
         fast_bias_correction=True,
     )
+    mixed_preset = getattr(getattr(nncf, "QuantizationPreset", None), "MIXED", None)
+    if mixed_preset is not None:
+        q_kwargs["preset"] = mixed_preset
     if ignored_scope is not None:
         q_kwargs["ignored_scope"] = ignored_scope
     quantized = nncf.quantize(ov_model, cal_ds, **q_kwargs)
@@ -609,6 +988,7 @@ def export_eave_icicle_openvino(
         "input_wh": [in_w, in_h],
         "named_outputs": ["icicle_probs", "presence_logit"],
         "fp32_protected_ops": keep_fp32_types,
+        "calibration": calibration or {},
         "artifacts": {
             "model_xml": {"filename": int8_xml.name, "sha256": _sha256(int8_xml)},
             "model_bin": {"filename": int8_bin.name, "sha256": _sha256(int8_bin)},
@@ -616,4 +996,11 @@ def export_eave_icicle_openvino(
     }
     manifest_path = out_dir / "bundle_manifest.sha256.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    # Write sidecar calibration JSON right next to both int8 and fp16 IRs so NeuralEaveIcicleDetector auto-loads it
+    if calibration:
+        for xml_p in (int8_xml, fp16_xml):
+            cal_p = xml_p.with_name(f"{xml_p.stem}.cal.json")
+            cal_p.write_text(json.dumps(calibration, indent=2), encoding="utf-8")
+
     return {"fp16_xml": str(fp16_xml), "int8_xml": str(int8_xml), "manifest": str(manifest_path)}

@@ -13,6 +13,7 @@ Fixes:
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import cv2
@@ -401,6 +402,14 @@ class NeuralEaveIcicleDetector:
         self._pt_model = None
         self._pt_device = "cpu"
 
+        # Auto-load OOF-calibrated thresholds from sidecar `<stem>.cal.json` or sibling `bundle_manifest.sha256.json`
+        self.default_prob_thresh: float = 0.50
+        self.default_presence_thresh: float = 0.55
+        self.default_min_peak_prob: float = 0.62
+        self.default_min_box_area: int = 36
+        self.calibration_source: str | None = None
+        self._load_sidecar_calibration()
+
         if self.model_path.suffix.lower() in {".pt", ".pth"}:
             import torch
             from ..training.icicle_trainer import EaveIcicleSegNet
@@ -424,6 +433,32 @@ class NeuralEaveIcicleDetector:
                 {"INFERENCE_NUM_THREADS": threads, "PERFORMANCE_HINT": "LATENCY", "NUM_STREAMS": "1"},
             )
             self._req = compiled.create_infer_request()
+
+    def _load_sidecar_calibration(self) -> None:
+        candidates = [
+            self.model_path.with_name(f"{self.model_path.stem}.cal.json"),
+            self.model_path.parent / "bundle_manifest.sha256.json",
+            self.model_path.parent.parent / "bundle_manifest.sha256.json",
+        ]
+        for cp in candidates:
+            if not cp.is_file():
+                continue
+            try:
+                raw = json.loads(cp.read_text(encoding="utf-8"))
+                cal = raw.get("calibration") if isinstance(raw.get("calibration"), dict) else raw
+                if isinstance(cal, dict) and any(k in cal for k in ("presence_thresh", "prob_thresh", "min_peak_prob")):
+                    if "prob_thresh" in cal:
+                        self.default_prob_thresh = float(cal["prob_thresh"])
+                    if "presence_thresh" in cal:
+                        self.default_presence_thresh = float(cal["presence_thresh"])
+                    if "min_peak_prob" in cal:
+                        self.default_min_peak_prob = float(cal["min_peak_prob"])
+                    if "min_box_area" in cal:
+                        self.default_min_box_area = max(16, int(cal["min_box_area"]))
+                    self.calibration_source = str(cp)
+                    return
+            except Exception:
+                continue
 
     def _infer_crop(self, crop_rgb: np.ndarray) -> tuple[np.ndarray, float]:
         im = Image.fromarray(crop_rgb).resize((self.input_w, self.input_h), Image.Resampling.BILINEAR)
@@ -462,10 +497,16 @@ class NeuralEaveIcicleDetector:
         callouts: list[list[int]],
         target_building_box: list[int] | None = None,
         viewpoint: str = "elevated_oblique",
-        prob_thresh: float = 0.45,
-        presence_thresh: float = 0.40,
+        prob_thresh: float | None = None,
+        presence_thresh: float | None = None,
+        min_peak_prob: float | None = None,
     ) -> tuple[list[list[int]], bool]:
         """Run neural eave-crop icicle segmentation coupled to the target building envelope."""
+        eff_prob = float(self.default_prob_thresh if prob_thresh is None else prob_thresh)
+        eff_pres = float(self.default_presence_thresh if presence_thresh is None else presence_thresh)
+        eff_peak = float(self.default_min_peak_prob if min_peak_prob is None else min_peak_prob)
+        eff_area = int(self.default_min_box_area)
+
         h, w = rgb.shape[:2]
         filtered_calls = filter_callouts_to_target_building(callouts, target_building_box)
         roof_frac = float(roof.mean()) if roof.size else 0.0
@@ -487,13 +528,19 @@ class NeuralEaveIcicleDetector:
         prob = cv2.resize(prob_s, (cw, ch), interpolation=cv2.INTER_LINEAR)
 
         boxes: list[list[int]] = []
-        if pres_p >= presence_thresh:
-            bin_m = ((prob >= prob_thresh) & (~crop_excl)).astype(np.uint8)
-            n, _, stats, _ = cv2.connectedComponentsWithStats(bin_m)
+        if pres_p >= eff_pres and (float(prob_s.max()) if prob_s.size else 0.0) >= eff_peak:
+            bin_m = ((prob >= eff_prob) & (~crop_excl)).astype(np.uint8)
+            n, labels, stats, _ = cv2.connectedComponentsWithStats(bin_m)
             min_bh = max(10, h // 55)
+            # Scale calibrated 280x560 area threshold smoothly to native crop pixel scale
+            area_scale = float(cw * ch) / float(self.input_w * self.input_h)
+            min_comp_area = max(24, int(round(eff_area * max(0.5, min(2.0, area_scale)))))
             for cid in range(1, n):
                 x, y, bw, bh, area = map(int, stats[cid])
-                if bh < min_bh or bw < 4 or area < 24:
+                if bh < min_bh or bw < 4 or area < min_comp_area:
+                    continue
+                comp_probs = prob[y : y + bh, x : x + bw][labels[y : y + bh, x : x + bw] == cid]
+                if comp_probs.size == 0 or float(comp_probs.max()) < eff_peak:
                     continue
                 gx1, gy1 = max(0, sx0 + x), max(0, sy0 + y)
                 gx2, gy2 = min(w, sx0 + x + bw), min(h, sy0 + y + bh)
