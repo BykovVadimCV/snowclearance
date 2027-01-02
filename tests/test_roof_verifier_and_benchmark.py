@@ -1321,19 +1321,35 @@ def test_track04_v3_vlm_icicle_pipeline_and_notebook(tmp_path: Path):
     assert cal["val_fpr"] <= 0.03
     assert cal["val_f1"] >= 0.95
 
-    # 4) Track 04 v3 notebook structural & syntax checks
+    # 4) Unified snow+icicle VLM response parser (ground_only_snow_trap forces tier_4=0 cleanly)
+    from snowclearance.training.icicle_triage import parse_unified_vlm_triage_response
+
+    u_heavy = parse_unified_vlm_triage_response(
+        '{"roof_visible": true, "is_snow_covered": true, "snow_tier_4": 3, "snow_score": 0.92, '
+        '"has_icicles": true, "icicle_score": 0.88, "ground_only_snow_trap": false, "viewpoint": "elevated_oblique"}'
+    )
+    assert u_heavy["snow_tier_4"] == 3 and u_heavy["tier_4"] == 3 and u_heavy["has_icicles"] is True
+    u_trap = parse_unified_vlm_triage_response(
+        '{"roof_visible": true, "is_snow_covered": true, "snow_tier_4": 3, "ground_only_snow_trap": true, "has_icicles": false}'
+    )
+    assert u_trap["snow_tier_4"] == 0 and u_trap["is_snow_covered"] is False
+
+    # 5) Track 04 v3 + Snow v9_v5 notebook structural & syntax checks
     nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "RoofCheck_Retrain_04_v3_Icicle_VLM_Clean_SegNet.ipynb"
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     code_sources = ["".join(c.get("source", [])) for c in nb["cells"] if c.get("cell_type") == "code"]
-    assert len(code_sources) >= 6
+    assert len(code_sources) >= 8
     for src in code_sources:
         ast.parse(src)
     full_src = "\n".join(code_sources)
     assert 'Path("/content/snowclearance_repo")' in full_src
     assert 'Path("/content/snowclearance")' not in full_src
+    assert "run_unified_vlm_triage" in full_src
     assert "build_vlm_verified_icicle_records" in full_src
     assert "calibrate_icicle_thresholds" in full_src
     assert "measure_icicle_int8_fp16_drift" in full_src
+    assert "RUN_SNOW_V9_V5_RETRAIN" in full_src
+    assert "snowclearance_v9_v5_corn392" in full_src
     assert "scan_source_tree" in full_src
 
 

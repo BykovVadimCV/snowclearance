@@ -412,3 +412,215 @@ def build_cvat_triage_packs(
         summary["train_zip"] = _write_cvat_zip(train_all, out_dir / "cvat_train_pack_650.zip", "cvat_train_pack_650")
 
     return summary
+
+
+SNOW_TIER_NAMES: dict[int, str] = {
+    0: "bare_cleared",
+    1: "thin_frost_legal",
+    2: "partial_snow_review",
+    3: "heavy_snow_violation",
+}
+
+UNIFIED_TRIAGE_SYSTEM_PROMPT = (
+    "You are an expert Moscow municipal roof safety inspector (ЖНМ-2005/04, ППМ № 1018). "
+    "Analyze the winter roof/facade photo for BOTH rooftop snow clearance (<5 cm thin frost with visible seams = legal tier 1; "
+    ">=5 cm snowbank or buried eave = violation tier 3; ground/yard snow only = not roof snow) AND hanging icicles, "
+    "cornice ice overhangs, or frozen drainpipes. Output ONLY a single valid JSON object with no markdown."
+)
+
+UNIFIED_TRIAGE_USER_PROMPT = (
+    "Inspect this photograph and return ONLY this JSON object:\n"
+    "{\n"
+    '  "roof_visible": true or false,\n'
+    '  "is_snow_covered": true or false,\n'
+    '  "snow_tier_4": integer 0 (bare roof), 1 (thin frost <5cm / visible standing seams), 2 (partial/borderline snow), or 3 (heavy snowpack >=5cm / buried eave),\n'
+    '  "snow_score": float 0.0 to 1.0,\n'
+    '  "snow_coverage_pct": float 0.0 to 100.0,\n'
+    '  "has_eave_snow_overhang": true or false,\n'
+    '  "ground_only_snow_trap": true or false,\n'
+    '  "seam_visible": true or false,\n'
+    '  "has_icicles": true or false,\n'
+    '  "icicle_score": float 0.0 to 1.0,\n'
+    '  "has_cornice_ice": true or false,\n'
+    '  "cornice_ice_score": float 0.0 to 1.0,\n'
+    '  "has_frozen_pipe": true or false,\n'
+    '  "frozen_pipe_score": float 0.0 to 1.0,\n'
+    '  "hard_negative_type": one of ["none", "clean_gutter", "bare_drainpipe", "clean_snow_cornice", "window_mullions", "bright_corner"],\n'
+    '  "viewpoint": one of ["street_upward", "elevated_oblique", "cctv_far", "close_up"],\n'
+    '  "confidence": float 0.0 to 1.0,\n'
+    '  "brief_note": short <=12 word description\n'
+    "}"
+)
+
+
+def parse_unified_vlm_triage_response(raw_text: str) -> dict:
+    """Parse combined snow + icicle structured JSON from a single Apache-2.0 VLM pass."""
+    base = parse_vlm_triage_response(raw_text)
+    text = (raw_text or "").strip()
+    m = re.search(r"\{.*\}", text, flags=re.DOTALL)
+    parsed: dict = {}
+    if m:
+        try:
+            parsed = json.loads(m.group(0))
+        except Exception:
+            parsed = {}
+
+    roof_visible = bool(parsed.get("roof_visible", True))
+    ground_trap = bool(parsed.get("ground_only_snow_trap", False))
+    try:
+        t4 = int(parsed.get("snow_tier_4", 0))
+    except (TypeError, ValueError):
+        t4 = 0
+    t4 = max(0, min(3, t4))
+    if ground_trap or not roof_visible:
+        t4 = 0
+    snow_score = _clamp01(parsed.get("snow_score"), {0: 0.05, 1: 0.25, 2: 0.55, 3: 0.90}[t4])
+    try:
+        cov_pct = max(0.0, min(100.0, float(parsed.get("snow_coverage_pct", 0.0))))
+    except (TypeError, ValueError):
+        cov_pct = 0.0
+    is_snow = bool(parsed.get("is_snow_covered", t4 >= 2)) and roof_visible and (not ground_trap)
+    has_eave_ov = bool(parsed.get("has_eave_snow_overhang", False)) and roof_visible
+    seam_vis = bool(parsed.get("seam_visible", t4 == 1))
+
+    return {
+        **base,
+        "roof_visible": roof_visible,
+        "is_snow_covered": is_snow,
+        "snow_tier_4": t4,
+        "tier_4": t4,
+        "snow_tier_name": SNOW_TIER_NAMES.get(t4, "bare_cleared"),
+        "snow_score": round(snow_score, 4),
+        "snow_coverage_pct": round(cov_pct, 2),
+        "has_eave_snow_overhang": has_eave_ov,
+        "ground_only_snow_trap": ground_trap,
+        "seam_visible": seam_vis,
+    }
+
+
+def run_unified_vlm_triage(
+    image_rows: list[dict],
+    out_dir: Path,
+    model_id: str = "Qwen/Qwen3-VL-8B-Instruct",
+    max_long_edge: int = 1024,
+    batch_size: int = 4,
+    use_4bit: bool = False,
+    max_images: int | None = None,
+    show_progress: bool = True,
+) -> Path:
+    """Resumably triage unlabeled Moscow winter photos for BOTH snow clearance and icicles in one VLM pass."""
+    if model_id not in APPROVED_VLM_MODELS:
+        raise ValueError(
+            f"Unapproved VLM model '{model_id}'. Use an Apache-2.0 approved model: {APPROVED_VLM_MODELS}"
+        )
+
+    import torch
+    from transformers import AutoModelForImageTextToText, AutoProcessor
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = out_dir / "unified_vlm_triage_manifest.jsonl"
+    done_ids = {r["id"] for r in load_jsonl(manifest_path) if r.get("id")}
+    rows = image_rows[:max_images] if max_images is not None else image_rows
+    pending = [r for r in rows if r["id"] not in done_ids]
+    if not pending:
+        return manifest_path
+
+    load_kwargs: dict = {
+        "device_map": "auto",
+        "torch_dtype": torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16,
+    }
+    if use_4bit:
+        from transformers import BitsAndBytesConfig
+
+        load_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.float16,
+        )
+
+    processor = AutoProcessor.from_pretrained(model_id, max_pixels=max_long_edge * max_long_edge)
+    if hasattr(processor, "tokenizer") and processor.tokenizer is not None:
+        processor.tokenizer.padding_side = "left"
+    model = AutoModelForImageTextToText.from_pretrained(model_id, **load_kwargs).eval()
+
+    pbar = None
+    if show_progress:
+        try:
+            from tqdm.auto import tqdm
+
+            pbar = tqdm(total=len(pending), desc=f"Unified VLM Triage ({Path(model_id).name})", unit="img")
+        except Exception:
+            pbar = None
+
+    with manifest_path.open("a", encoding="utf-8") as mf:
+        for start in range(0, len(pending), max(1, batch_size)):
+            chunk = pending[start : start + max(1, batch_size)]
+            loaded_rows: list[dict] = []
+            pil_imgs: list[Image.Image] = []
+            texts: list[str] = []
+
+            for r in chunk:
+                p = Path(r["image_path"])
+                if not p.is_file():
+                    continue
+                try:
+                    im = _load_resized_pil(p, max_long_edge=max_long_edge)
+                except Exception:
+                    continue
+                msgs = [
+                    {"role": "system", "content": [{"type": "text", "text": UNIFIED_TRIAGE_SYSTEM_PROMPT}]},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image", "image": im},
+                            {"type": "text", "text": UNIFIED_TRIAGE_USER_PROMPT},
+                        ],
+                    },
+                ]
+                prompt_str = processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+                loaded_rows.append(r)
+                pil_imgs.append(im)
+                texts.append(prompt_str)
+
+            if not loaded_rows:
+                if pbar is not None:
+                    pbar.update(len(chunk))
+                continue
+
+            inputs = processor(text=texts, images=pil_imgs, padding=True, return_tensors="pt").to(model.device)
+            with torch.inference_mode():
+                gen_ids = model.generate(**inputs, max_new_tokens=240, do_sample=False)
+            in_len = inputs["input_ids"].shape[1]
+            decoded = processor.batch_decode(gen_ids[:, in_len:], skip_special_tokens=True)
+
+            for r, raw_out in zip(loaded_rows, decoded):
+                triage = parse_unified_vlm_triage_response(raw_out)
+                rec = {
+                    "id": r["id"],
+                    "image_path": r["image_path"],
+                    "rel_path": r.get("rel_path", ""),
+                    "building_group_id": r.get("building_group_id") or r["id"],
+                    "dhash": r.get("dhash", ""),
+                    "source_folder": r.get("source_folder", ""),
+                    "triage_model": model_id,
+                    **triage,
+                }
+                mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+            mf.flush()
+            del inputs, gen_ids, pil_imgs
+            if (start // max(1, batch_size)) % 20 == 0:
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            if pbar is not None:
+                pbar.update(len(chunk))
+
+    if pbar is not None:
+        pbar.close()
+    del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return manifest_path
+
