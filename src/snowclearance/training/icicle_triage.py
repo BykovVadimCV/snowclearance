@@ -429,33 +429,40 @@ UNIFIED_TRIAGE_SYSTEM_PROMPT = (
 )
 
 UNIFIED_TRIAGE_USER_PROMPT = (
-    "Inspect this photograph and return ONLY this JSON object:\n"
-    "{\n"
-    '  "roof_visible": true or false,\n'
-    '  "is_snow_covered": true or false,\n'
-    '  "snow_tier_4": integer 0 (bare roof), 1 (thin frost <5cm / visible standing seams), 2 (partial/borderline snow), or 3 (heavy snowpack >=5cm / buried eave),\n'
-    '  "snow_score": float 0.0 to 1.0,\n'
-    '  "snow_coverage_pct": float 0.0 to 100.0,\n'
-    '  "has_eave_snow_overhang": true or false,\n'
-    '  "ground_only_snow_trap": true or false,\n'
-    '  "seam_visible": true or false,\n'
-    '  "has_icicles": true or false,\n'
-    '  "icicle_score": float 0.0 to 1.0,\n'
-    '  "has_cornice_ice": true or false,\n'
-    '  "cornice_ice_score": float 0.0 to 1.0,\n'
-    '  "has_frozen_pipe": true or false,\n'
-    '  "frozen_pipe_score": float 0.0 to 1.0,\n'
-    '  "hard_negative_type": one of ["none", "clean_gutter", "bare_drainpipe", "clean_snow_cornice", "window_mullions", "bright_corner"],\n'
-    '  "viewpoint": one of ["street_upward", "elevated_oblique", "cctv_far", "close_up"],\n'
-    '  "confidence": float 0.0 to 1.0,\n'
-    '  "brief_note": short <=12 word description\n'
-    "}"
+    "Return ONLY compact JSON on one line (no markdown, no explanation):\n"
+    '{"rv":0|1,"t4":0|1|2|3,"sm":0|1,"gt":0|1,"ic":0|1,"ci":0|1,"fp":0|1,"hn":"none"|"gutter"|"pipe"|"cornice"|"mullion"|"corner","vp":"street"|"oblique"|"cctv"|"close"}\n'
+    "Keys: rv=roof_visible, t4=snow_tier(0=bare,1=frost<5cm,2=partial,3=heavy>=5cm), sm=standing_seams_visible, "
+    "gt=ground_only_snow_trap, ic=hanging_icicles, ci=cornice_ice_curtain, fp=frozen_drainpipe, hn=hard_negative_type, vp=viewpoint."
 )
+
+_COMPACT_HN_MAP: dict[str, str] = {
+    "none": "none",
+    "gutter": "clean_gutter",
+    "clean_gutter": "clean_gutter",
+    "pipe": "bare_drainpipe",
+    "bare_drainpipe": "bare_drainpipe",
+    "cornice": "clean_snow_cornice",
+    "clean_snow_cornice": "clean_snow_cornice",
+    "mullion": "window_mullions",
+    "window_mullions": "window_mullions",
+    "corner": "bright_corner",
+    "bright_corner": "bright_corner",
+}
+
+_COMPACT_VP_MAP: dict[str, str] = {
+    "street": "street_upward",
+    "street_upward": "street_upward",
+    "oblique": "elevated_oblique",
+    "elevated_oblique": "elevated_oblique",
+    "cctv": "cctv_far",
+    "cctv_far": "cctv_far",
+    "close": "close_up",
+    "close_up": "close_up",
+}
 
 
 def parse_unified_vlm_triage_response(raw_text: str) -> dict:
-    """Parse combined snow + icicle structured JSON from a single Apache-2.0 VLM pass."""
-    base = parse_vlm_triage_response(raw_text)
+    """Parse combined snow + icicle JSON (supports both compact fast keys and full legacy keys)."""
     text = (raw_text or "").strip()
     m = re.search(r"\{.*\}", text, flags=re.DOTALL)
     parsed: dict = {}
@@ -465,26 +472,59 @@ def parse_unified_vlm_triage_response(raw_text: str) -> dict:
         except Exception:
             parsed = {}
 
-    roof_visible = bool(parsed.get("roof_visible", True))
-    ground_trap = bool(parsed.get("ground_only_snow_trap", False))
+    def _b(key_full: str, key_short: str, default: bool = False) -> bool:
+        val = parsed.get(key_full, parsed.get(key_short, default))
+        if isinstance(val, str):
+            return val.strip().lower() in {"1", "true", "yes"}
+        return bool(val)
+
+    roof_visible = _b("roof_visible", "rv", True)
+    ground_trap = _b("ground_only_snow_trap", "gt", False)
+    raw_t4 = parsed.get("snow_tier_4", parsed.get("t4", 0))
     try:
-        t4 = int(parsed.get("snow_tier_4", 0))
+        t4 = int(raw_t4)
     except (TypeError, ValueError):
         t4 = 0
     t4 = max(0, min(3, t4))
     if ground_trap or not roof_visible:
         t4 = 0
+
+    has_icicles = _b("has_icicles", "ic", False)
+    has_cornice = _b("has_cornice_ice", "ci", False)
+    has_pipe = _b("has_frozen_pipe", "fp", False)
+    icicle_score = _clamp01(parsed.get("icicle_score"), 0.88 if has_icicles else 0.04)
+    cornice_score = _clamp01(parsed.get("cornice_ice_score"), 0.85 if has_cornice else 0.04)
+    pipe_score = _clamp01(parsed.get("frozen_pipe_score"), 0.85 if has_pipe else 0.04)
+    hazard_score = max(icicle_score, cornice_score, pipe_score)
+
+    hn_raw = str(parsed.get("hard_negative_type", parsed.get("hn", "none"))).strip().lower()
+    hn = _COMPACT_HN_MAP.get(hn_raw, "none")
+    vp_raw = str(parsed.get("viewpoint", parsed.get("vp", "elevated_oblique"))).strip().lower()
+    vp = _COMPACT_VP_MAP.get(vp_raw, "elevated_oblique")
+
     snow_score = _clamp01(parsed.get("snow_score"), {0: 0.05, 1: 0.25, 2: 0.55, 3: 0.90}[t4])
     try:
-        cov_pct = max(0.0, min(100.0, float(parsed.get("snow_coverage_pct", 0.0))))
+        cov_pct = max(0.0, min(100.0, float(parsed.get("snow_coverage_pct", {0: 0.0, 1: 20.0, 2: 50.0, 3: 85.0}[t4]))))
     except (TypeError, ValueError):
         cov_pct = 0.0
-    is_snow = bool(parsed.get("is_snow_covered", t4 >= 2)) and roof_visible and (not ground_trap)
-    has_eave_ov = bool(parsed.get("has_eave_snow_overhang", False)) and roof_visible
-    seam_vis = bool(parsed.get("seam_visible", t4 == 1))
+    is_snow = _b("is_snow_covered", "is_snow_covered", t4 >= 2) and roof_visible and (not ground_trap)
+    has_eave_ov = _b("has_eave_snow_overhang", "has_eave_snow_overhang", t4 == 3) and roof_visible
+    seam_vis = _b("seam_visible", "sm", t4 == 1)
+    confidence = _clamp01(parsed.get("confidence"), 0.80 if parsed else 0.0)
 
     return {
-        **base,
+        "has_icicles": has_icicles,
+        "icicle_score": round(icicle_score, 4),
+        "has_cornice_ice": has_cornice,
+        "cornice_ice_score": round(cornice_score, 4),
+        "has_frozen_pipe": has_pipe,
+        "frozen_pipe_score": round(pipe_score, 4),
+        "hazard_score": round(hazard_score, 4),
+        "hard_negative_type": hn,
+        "viewpoint": vp,
+        "confidence": round(confidence, 4),
+        "brief_note": str(parsed.get("brief_note", ""))[:120],
+        "parse_ok": bool(parsed),
         "roof_visible": roof_visible,
         "is_snow_covered": is_snow,
         "snow_tier_4": t4,
@@ -502,13 +542,13 @@ def run_unified_vlm_triage(
     image_rows: list[dict],
     out_dir: Path,
     model_id: str = "Qwen/Qwen3-VL-8B-Instruct",
-    max_long_edge: int = 1024,
+    max_long_edge: int = 640,
     batch_size: int = 4,
     use_4bit: bool = False,
     max_images: int | None = None,
     show_progress: bool = True,
 ) -> Path:
-    """Resumably triage unlabeled Moscow winter photos for BOTH snow clearance and icicles in one VLM pass."""
+    """Fast, resumable GPU-pinned Apache-2.0 VLM triage for BOTH snow clearance and icicles in one pass."""
     if model_id not in APPROVED_VLM_MODELS:
         raise ValueError(
             f"Unapproved VLM model '{model_id}'. Use an Apache-2.0 approved model: {APPROVED_VLM_MODELS}"
@@ -525,9 +565,12 @@ def run_unified_vlm_triage(
     if not pending:
         return manifest_path
 
+    # Pin strictly to GPU 0 (never device_map="auto" which can silently spill layers to CPU and crawl at 40s/img)
+    dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
     load_kwargs: dict = {
-        "device_map": "auto",
-        "torch_dtype": torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16,
+        "device_map": {"": 0} if torch.cuda.is_available() else "cpu",
+        "dtype": dtype,
+        "attn_implementation": "sdpa",
     }
     if use_4bit:
         from transformers import BitsAndBytesConfig
@@ -535,20 +578,31 @@ def run_unified_vlm_triage(
         load_kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
             bnb_4bit_compute_dtype=torch.float16,
         )
 
-    processor = AutoProcessor.from_pretrained(model_id, max_pixels=max_long_edge * max_long_edge)
+    max_px = int(max_long_edge * max_long_edge)
+    try:
+        processor = AutoProcessor.from_pretrained(model_id, size={"longest_edge": max_px, "shortest_edge": 256 * 256})
+    except TypeError:
+        processor = AutoProcessor.from_pretrained(model_id, max_pixels=max_px)
     if hasattr(processor, "tokenizer") and processor.tokenizer is not None:
         processor.tokenizer.padding_side = "left"
-    model = AutoModelForImageTextToText.from_pretrained(model_id, **load_kwargs).eval()
+
+    try:
+        model = AutoModelForImageTextToText.from_pretrained(model_id, **load_kwargs).eval()
+    except TypeError:
+        load_kwargs["torch_dtype"] = load_kwargs.pop("dtype")
+        load_kwargs.pop("attn_implementation", None)
+        model = AutoModelForImageTextToText.from_pretrained(model_id, **load_kwargs).eval()
 
     pbar = None
     if show_progress:
         try:
             from tqdm.auto import tqdm
 
-            pbar = tqdm(total=len(pending), desc=f"Unified VLM Triage ({Path(model_id).name})", unit="img")
+            pbar = tqdm(total=len(pending), desc=f"Fast Unified VLM ({Path(model_id).name})", unit="img")
         except Exception:
             pbar = None
 
@@ -589,7 +643,7 @@ def run_unified_vlm_triage(
 
             inputs = processor(text=texts, images=pil_imgs, padding=True, return_tensors="pt").to(model.device)
             with torch.inference_mode():
-                gen_ids = model.generate(**inputs, max_new_tokens=240, do_sample=False)
+                gen_ids = model.generate(**inputs, max_new_tokens=96, do_sample=False, use_cache=True)
             in_len = inputs["input_ids"].shape[1]
             decoded = processor.batch_decode(gen_ids[:, in_len:], skip_special_tokens=True)
 
